@@ -766,7 +766,7 @@ index 0000000..d5dd593
 +}
 +
 +@MainActor
-+private class KmusicQRLoginViewController: UIViewController {
++class KmusicQRLoginViewController: UIViewController {
 +    enum Platform { case kugou, qishui }
 +
 +    private let platform: Platform
