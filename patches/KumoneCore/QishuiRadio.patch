@@ -1,0 +1,161 @@
+diff --git a/Sources/Kumone/Core/Player/PlayerServiceIOS.swift b/Sources/Kumone/Core/Player/PlayerServiceIOS.swift
+--- a/Sources/Kumone/Core/Player/PlayerServiceIOS.swift
++++ b/Sources/Kumone/Core/Player/PlayerServiceIOS.swift
+@@ -151,6 +151,13 @@
+ 
+     @Published private(set) var isFMMode = false
+     @Published private(set) var fmUpcoming: [Track] = []
++    /// 汽水连续电台当前模式；nil 表示不是汽水场景（网易云私人漫游）。
++    private var activeQishuiScene: QishuiListeningScene?
++    /// 汽水 feed 分页状态（cursor / requestCount / hasMore），种子见 startQishuiScene。
++    private var qishuiFeedState: QishuiFeedState?
++    /// C3 未决 #4：已播上报反查不到原生 id 的累计次数（重启后恢复的旧队列）。
++    /// 只记数 + 写日志，不静默吞掉；真机复测时看该计数是否增长。
++    private var qishuiPlayedMediaMissCount = 0
+     /// Where playback was most recently started from, newest first —
+     /// surfaced as "Recently Played" in the Dock menu.
+     @Published private(set) var recentContexts: [PlayContext] = []
+@@ -407,6 +414,8 @@
+         guard !tracks.isEmpty else { return }
+         if let context { recordRecent(context) }
+         isFMMode = false
++        activeQishuiScene = nil
++        qishuiFeedState = nil
+         queue = tracks
+         self.source = source
+         playNextList.removeAll()
+@@ -654,8 +663,10 @@
+     // MARK: - Personal FM
+ 
+     func startFM() {
+-        guard !isFMMode || !isPlaying else { return }
++        guard !isFMMode || !isPlaying || activeQishuiScene != nil else { return }
+         recordRecent(.fm)
++        activeQishuiScene = nil
++        qishuiFeedState = nil
+         isFMMode = true
+         shuffleEnabled = false
+         repeatMode = .off
+@@ -667,6 +678,28 @@
+         Task { await fmAdvance() }
+     }
+ 
++    /// 汽水音乐「听歌模式」连续电台：把模式放进 FM 模式，按页自动续播，播完一批不停。
++    /// 入口供 C6 的 UIKit 汽水主页调用（方法签名见 VERIFICATION.md §C6 入口签名）。
++    /// 不走 `playlistTracks` 那条路（C3 未决 #5：电台分支依赖先调过 discoveryRadios()）。
++    func startQishuiScene(_ scene: QishuiListeningScene, initialTracks: [Track]) {
++        guard !initialTracks.isEmpty else { return }
++        recordRecent(PlayContext(kind: .fm, id: 0, name: scene.title))
++        activeQishuiScene = scene
++        var seed = QishuiMusicAPI.shared.feedState(.scene(scene))
++        seed.requestCount = 1
++        qishuiFeedState = seed
++        isFMMode = true
++        shuffleEnabled = false
++        repeatMode = .off
++        queue = []
++        shuffledQueue = []
++        playNextList = []
++        currentIndex = -1
++        source = .none
++        fmUpcoming = initialTracks
++        Task { await fmAdvance() }
++    }
++
+     func fmNext() {
+         guard isFMMode else { return }
+         Task { await fmAdvance() }
+@@ -674,12 +707,62 @@
+ 
+     func fmTrash() {
+         guard isFMMode, let track = currentTrack else { return }
++        // 汽水场景下不调网易云 fmTrash：统一 id 不是网易云 id，服务端不认。
++        let isQishuiScene = activeQishuiScene != nil
+         Task {
+             await fmAdvance()
++            guard !isQishuiScene else { return }
+             try? await MusicAPI.fmTrash(id: track.id)
+         }
+     }
+ 
++    /// 下一批 FM 曲目：汽水场景走 feed 分页，取不到回落 fresh 第一页；其余走网易云私人漫游。
++    private func fetchNextFMTracks() async -> [Track]? {
++        if let scene = activeQishuiScene {
++            guard ExtraPlatformAuthStore.shared.activePlatform == .qishui else { return nil }
++            let state = qishuiFeedState ?? {
++                var seed = QishuiMusicAPI.shared.feedState(.scene(scene))
++                seed.requestCount = 1
++                return seed
++            }()
++            // 已播上报：能传就传；反查不到原生 id（C3 未决 #4，重启后恢复的旧队列）
++            // 时记数 + 写日志，不悄悄吞掉，feedPage 用空已播列表调用。
++            let played: [QishuiPlayedMedia]
++            if let current = currentTrack,
++               let media = QishuiMusicAPI.shared.playedMedia(track: current, position: progress) {
++                played = [media]
++            } else {
++                if currentTrack != nil {
++                    qishuiPlayedMediaMissCount += 1
++                    Self.resolveLog.warning("Qishui radio: played-media lookup missed (count \(self.qishuiPlayedMediaMissCount, privacy: .public)); feedPage called with empty played list, server may repeat songs")
++                }
++                played = []
++            }
++            if let page = try? await QishuiMusicAPI.shared.feedPage(state, played: played) {
++                qishuiFeedState = page.state
++                let mapped = ExtraPlatformRouter.shared.tracks(from: page.songs)
++                if !mapped.isEmpty { return mapped }
++            }
++            return try? await ExtraPlatformRouter.shared.qishuiSceneTracks(scene)
++        }
++        return try? await MusicAPI.personalFM()
++    }
++
++    /// 把新取到的 FM 曲目追加到待播队列，按统一 id 去重（当前曲也算已见）。
++    /// 全是重复时仍追加除当前曲外的一批（3.1 同款兜底），宁可重复也别断流。
++    private func appendFMTracks(_ more: [Track]) {
++        guard !more.isEmpty else { return }
++        var seen = Set(fmUpcoming.map(\.id))
++        if let cur = currentTrack?.id { seen.insert(cur) }
++        let fresh = more.filter { seen.insert($0.id).inserted }
++        if !fresh.isEmpty {
++            fmUpcoming.append(contentsOf: fresh)
++        } else {
++            let fallback = more.filter { $0.id != currentTrack?.id }
++            fmUpcoming.append(contentsOf: fallback.isEmpty ? more : fallback)
++        }
++    }
++
+     private func fmAdvance() async {
+         if usesOfflineQueue {
+             advanceOffline()
+@@ -687,12 +770,15 @@
+         }
+         if fmUpcoming.isEmpty {
+             for attempt in 0..<3 {
+-                if let tracks = try? await MusicAPI.personalFM(), !tracks.isEmpty {
++                if let tracks = await fetchNextFMTracks(), !tracks.isEmpty {
+                     fmUpcoming = tracks
+                     break
+                 }
+                 if attempt == 2 {
+-                    ToastCenter.shared.show(String(localized: "获取私人漫游数据失败"))
++                    // 汽水场景不弹网易云的失败 toast：失败原因与私人漫游无关。
++                    if activeQishuiScene == nil {
++                        ToastCenter.shared.show(String(localized: "获取私人漫游数据失败"))
++                    }
+                     return
+                 }
+                 try? await Task.sleep(for: .seconds(1))
+@@ -702,9 +788,9 @@
+         let track = fmUpcoming.removeFirst()
+         pendingAutoAdvance = true
+         startPlaying(track)
+-        if fmUpcoming.count < 1 {
+-            if let more = try? await MusicAPI.personalFM() {
+-                fmUpcoming.append(contentsOf: more)
++        if fmUpcoming.count <= 2 {
++            if let more = await fetchNextFMTracks(), !more.isEmpty {
++                appendFMTracks(more)
+             }
+         }
+     }

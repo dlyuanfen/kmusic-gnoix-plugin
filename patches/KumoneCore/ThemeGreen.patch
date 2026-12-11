@@ -1,0 +1,32 @@
+diff --git a/Sources/Kumone/Features/KumoneRootViewController+iOS.swift b/Sources/Kumone/Features/KumoneRootViewController+iOS.swift
+index a746ab6..7cff6d6 100644
+--- a/Sources/Kumone/Features/KumoneRootViewController+iOS.swift
++++ b/Sources/Kumone/Features/KumoneRootViewController+iOS.swift
+@@ -46,7 +46,10 @@ public final class KumoneRootViewController: UIViewController {
+     public override func viewDidLoad() {
+         super.viewDidLoad()
+         view.backgroundColor = .systemBackground
++        // Kmusic: explicit green tint. Do NOT copy Antunes's
++        // `.tint(context.theme.accentColor)` here — the host accent would
++        // override the plugin's own green.
+         view.tintColor = NativeTheme.accent
+ 
+         // Kmusic: skip the first-launch quiz gate. Configure the NetEase
+         // endpoints directly (api 163 / cdn 126 -> music.163.com), so the
+diff --git a/Sources/Kumone/NativeUI/NativeTheme.swift b/Sources/Kumone/NativeUI/NativeTheme.swift
+index 8539990..7f5ca63 100644
+--- a/Sources/Kumone/NativeUI/NativeTheme.swift
++++ b/Sources/Kumone/NativeUI/NativeTheme.swift
+@@ -14,9 +14,9 @@ typealias PlatformLabel = UILabel
+ 
+ /// Platform color and font tokens mirroring `Theme` for native views.
+ enum NativeTheme {
+-    static let accent = PlatformColor(red: 0.925, green: 0.286, blue: 0.286, alpha: 1) // #EC4949
+-    static let accentDeep = PlatformColor(red: 0.788, green: 0.161, blue: 0.161, alpha: 1) // #C92929
+-    static let accentGradientStart = PlatformColor(red: 0.973, green: 0.357, blue: 0.357, alpha: 1)
++    static let accent = PlatformColor(red: 0.106, green: 0.525, blue: 0.278, alpha: 1) // #1B8647
++    static let accentDeep = PlatformColor(red: 0.078, green: 0.400, blue: 0.212, alpha: 1) // #146636
++    static let accentGradientStart = PlatformColor(red: 0.184, green: 0.663, blue: 0.408, alpha: 1) // #2FA968
+ 
+     #if os(macOS)
+     static var primaryText: NSColor { .labelColor }

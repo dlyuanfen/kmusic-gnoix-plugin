@@ -1,0 +1,358 @@
+diff --git a/Sources/Kumone/Core/PlatformCompatibility.swift b/Sources/Kumone/Core/PlatformCompatibility.swift
+index 4995616..b3aeed9 100644
+--- a/Sources/Kumone/Core/PlatformCompatibility.swift
++++ b/Sources/Kumone/Core/PlatformCompatibility.swift
+@@ -42,6 +42,10 @@ public enum Platform {
+         NSPasteboard.general.clearContents()
+         NSPasteboard.general.setString(string, forType: .string)
+     }
++
++    public static var pasteboardString: String? {
++        NSPasteboard.general.string(forType: .string)
++    }
+ }
+ 
+ #elseif os(iOS)
+@@ -86,5 +90,9 @@ public enum Platform {
+     public static func copyToPasteboard(string: String) {
+         UIPasteboard.general.string = string
+     }
++
++    public static var pasteboardString: String? {
++        UIPasteboard.general.string
++    }
+ }
+ #endif
+diff --git a/Sources/Kumone/Core/Storage/AccountStore.swift b/Sources/Kumone/Core/Storage/AccountStore.swift
+index b56b3ea..4733a11 100644
+--- a/Sources/Kumone/Core/Storage/AccountStore.swift
++++ b/Sources/Kumone/Core/Storage/AccountStore.swift
+@@ -251,6 +251,94 @@ final class AccountStore: ObservableObject {
+     }
+ }
+ 
++// MARK: - 登录数据搬运
++
++extension AccountStore {
++    /// 已保存的网易云登录账号记录（UserDefaults JSON）。
++    /// 0.4.0 的 `AccountStore` 是单账号：当前会话不进这个列表，只记
++    /// 剪贴板导入的额外网易云账号；导出时当前会话排在最前。
++    /// 注意：1.1.0 靠 `SavedMusicAccounts` 存多账号，0.4.0 里没有这个类型，
++    /// 故这里只做最小持久化；切到已保存网易云账号的列表 UI 尚未有（见 VERIFICATION.md）。
++    private struct SavedNeteaseRecord: Codable, Equatable {
++        let id: Int
++        let nickname: String
++        let avatarURL: String?
++        let vipType: Int
++        let cookies: [String: String]
++    }
++
++    private static let savedNeteaseAccountsKey = "kmusic.savedNeteaseAccounts.v1"
++
++    private func loadSavedNeteaseRecords() -> [SavedNeteaseRecord] {
++        guard let data = UserDefaults.standard.data(forKey: Self.savedNeteaseAccountsKey),
++              let records = try? JSONDecoder().decode([SavedNeteaseRecord].self, from: data) else {
++            return []
++        }
++        return records
++    }
++
++    private func saveSavedNeteaseRecords(_ records: [SavedNeteaseRecord]) {
++        guard let data = try? JSONEncoder().encode(records) else { return }
++        UserDefaults.standard.set(data, forKey: Self.savedNeteaseAccountsKey)
++    }
++
++    /// 登录数据导出：当前网易云会话 + 已保存的网易云账号（含凭证）。
++    func loginTransferRecords() -> [LoginTransferAccount] {
++        var accounts: [LoginTransferAccount] = []
++        if let profile, profile.userId > 0,
++           MusicClient.shared.authenticationCookies()["MUSIC_U"]?.isEmpty == false {
++            accounts.append(LoginTransferAccount(platform: .netease, userID: String(profile.userId),
++                                                 nickname: profile.nickname, avatarURL: profile.avatarUrl,
++                                                 vipBadge: profile.vipType > 0 ? "会员" : "",
++                                                 credentials: MusicClient.shared.authenticationCookies()))
++        }
++        let seen = Set(accounts.map(\.userID))
++        accounts += loadSavedNeteaseRecords()
++            .filter { !seen.contains(String($0.id)) && $0.id > 0 && $0.cookies["MUSIC_U"]?.isEmpty == false }
++            .map { record in
++                LoginTransferAccount(platform: .netease, userID: String(record.id),
++                                     nickname: record.nickname, avatarURL: record.avatarURL,
++                                     vipBadge: record.vipType > 0 ? "会员" : "",
++                                     credentials: record.cookies)
++            }
++        return accounts
++    }
++
++    /// 本机网易云登录账号总数（当前会话 + 已保存），供跨平台槽位计数用。
++    var loginTransferAccountCount: Int { loginTransferRecords().count }
++
++    /// 登录数据导入：只补新账号，不动当前会话；返回新增数量。
++    @discardableResult
++    func importLoginTransfer(_ incoming: [LoginTransferAccount]) throws -> Int {
++        guard !incoming.isEmpty else { return 0 }
++        var saved = loadSavedNeteaseRecords()
++        var existing = Set(saved.map(\.id))
++        let currentID = profile?.userId
++        let currentCount: Int = {
++            guard let profile, profile.userId > 0 else { return 0 }
++            return MusicClient.shared.authenticationCookies()["MUSIC_U"]?.isEmpty == false ? 1 : 0
++        }()
++        var added = 0
++        for item in incoming where item.platform == .netease {
++            guard let uid = Int(item.userID), uid > 0,
++                  item.credentials["MUSIC_U"]?.isEmpty == false,
++                  uid != currentID, !existing.contains(uid) else { continue }
++            let otherCount = saved.count + currentCount + ExtraPlatformAuthStore.shared.totalSavedAccountsCount
++            guard otherCount < AccountSlotPolicy.maxAccounts else { throw LoginTransferService.Failure.limit }
++            saved.append(SavedNeteaseRecord(id: uid, nickname: item.nickname,
++                                            avatarURL: item.avatarURL,
++                                            vipType: item.vipBadge?.isEmpty == false ? 1 : 0,
++                                            cookies: item.credentials))
++            existing.insert(uid)
++            added += 1
++        }
++        if added > 0 {
++            saveSavedNeteaseRecords(saved)
++        }
++        return added
++    }
++}
++
+ // MARK: - Toasts
+ 
+ struct Toast: Identifiable, Equatable {
+diff --git a/Sources/Kumone/Core/Storage/ExtraPlatformAuthStore.swift b/Sources/Kumone/Core/Storage/ExtraPlatformAuthStore.swift
+index 826fc89..951203b 100644
+--- a/Sources/Kumone/Core/Storage/ExtraPlatformAuthStore.swift
++++ b/Sources/Kumone/Core/Storage/ExtraPlatformAuthStore.swift
+@@ -418,6 +418,52 @@ final class ExtraPlatformAuthStore: ObservableObject {
+     }
+ }
+ 
++// MARK: - 登录数据搬运
++
++@MainActor
++extension ExtraPlatformAuthStore {
++    /// 登录数据导出：本机保存的全部酷狗 / 汽水账号。
++    func loginTransferRecords() -> [LoginTransferAccount] {
++        records
++            .filter { $0.platform.isExtraPlatform }
++            .map { record in
++                LoginTransferAccount(platform: record.platform, userID: record.userID,
++                                     nickname: record.nickname,
++                                     avatarURL: record.avatarURL.isEmpty ? nil : record.avatarURL,
++                                     vipBadge: record.vipBadge, credentials: record.credentials)
++            }
++    }
++
++    /// 登录数据导入：只补新账号，不切换当前会话；返回新增数量。
++    @discardableResult
++    func importLoginTransfer(_ incoming: [LoginTransferAccount]) throws -> Int {
++        guard !incoming.isEmpty else { return 0 }
++        var next = records
++        var existing = Set(next.map(\.id))
++        var added = 0
++        for item in incoming where item.platform.isExtraPlatform {
++            let accountID = "\(item.platform.scopePrefix):\(item.userID)"
++            guard !item.userID.isEmpty,
++                  !existing.contains(accountID),
++                  Self.transferUserID(platform: item.platform, credentials: item.credentials) == item.userID
++            else { continue }
++            let otherCount = next.count + AccountStore.shared.loginTransferAccountCount
++            guard otherCount < AccountSlotPolicy.maxAccounts else { throw LoginTransferService.Failure.limit }
++            next.append(SavedRecord(id: accountID, platform: item.platform, userID: item.userID,
++                                    nickname: item.nickname, vipBadge: item.vipBadge ?? "",
++                                    avatarURL: item.avatarURL ?? "", credentials: item.credentials))
++            existing.insert(accountID)
++            added += 1
++        }
++        if added > 0 {
++            guard Self.saveRecordsToKeychain(next) else { throw AuthError.saveFailed }
++            records = next
++            publishState()
++        }
++        return added
++    }
++}
++
+ /// 供 C8 播放来源组用的已保存账号快照（3.1 `SavedPlaybackAccount` 同款，
+ /// 平台类型由 3.1 的 `ProviderSongSource` 换成 0.4.0 的 `MusicPlatform`；
+ /// 3.1 的定义在 `SettingsManager.swift`，0.4.0 里不存在，故定义在这里）。
+diff --git a/Sources/Kumone/Features/Pages/SettingsViewController+iOS.swift b/Sources/Kumone/Features/Pages/SettingsViewController+iOS.swift
+index ac4531c..71f345f 100644
+--- a/Sources/Kumone/Features/Pages/SettingsViewController+iOS.swift
++++ b/Sources/Kumone/Features/Pages/SettingsViewController+iOS.swift
+@@ -44,6 +44,10 @@ final class SettingsViewController: SettingsListController, UIDocumentPickerDele
+     private let sources = CustomSourceStore.shared
+     private var syncConnectionError: String?
+     private var pickingSyncFolder = false
++    /// 剪贴板登录导入/导出进行中：期间禁用两个搬运按钮（对照 1.1.0 的
++    /// `.disabled(switchingAccount != nil)`；0.4.0 设置页没有切换账号状态，
++    /// 导入/导出本身是同步操作，见 VERIFICATION.md）。
++    private var transferBusy = false
+ 
+     override func viewDidLoad() {
+         title = String(localized: "设置")
+@@ -448,9 +452,61 @@ final class SettingsViewController: SettingsListController, UIDocumentPickerDele
+             row.titleColor = .secondaryLabel
+             rows = [row]
+         }
++        // 登录数据搬运：与 Antunes 1.1.0 同一套「剪贴板 JSON」思路，格式见 LoginTransferService。
++        var exportRow = SettingsRow(id: "exportLoginTransfer", title: String(localized: "导出登录数据到剪贴板"),
++                                    kind: .button(destructive: false, busy: false) { [weak self] in
++                                        self?.exportLoginTransfer()
++                                    })
++        exportRow.image = "square.and.arrow.up"
++        exportRow.isEnabled = !transferBusy
++        var importRow = SettingsRow(id: "importLoginTransfer", title: String(localized: "从剪贴板导入登录数据"),
++                                    kind: .button(destructive: false, busy: false) { [weak self] in
++                                        self?.importLoginTransfer()
++                                    })
++        importRow.image = "square.and.arrow.down"
++        importRow.isEnabled = !transferBusy
++        rows.append(contentsOf: [
++            exportRow,
++            importRow,
++            caption("loginTransferCaption", String(localized: "登录数据以明文 JSON 写入剪贴板，导入后及时清除剪贴板")),
++        ])
+         return SettingsSection(id: "account", header: String(localized: "账号"), rows: rows)
+     }
+ 
++    /// 导出登录数据到剪贴板；操作期间禁用两个搬运按钮。
++    private func exportLoginTransfer() {
++        transferBusy = true
++        setNeedsRowsUpdate()
++        defer {
++            transferBusy = false
++            setNeedsRowsUpdate()
++        }
++        do {
++            Platform.copyToPasteboard(string: try LoginTransferService.exportText())
++            ToastCenter.shared.show(String(localized: "登录数据已复制到剪贴板，导入后及时清除剪贴板"))
++        } catch {
++            ToastCenter.shared.show(error.localizedDescription)
++        }
++    }
++
++    /// 从剪贴板导入登录数据：只补新账号，不切换当前会话。
++    private func importLoginTransfer() {
++        transferBusy = true
++        setNeedsRowsUpdate()
++        defer {
++            transferBusy = false
++            setNeedsRowsUpdate()
++        }
++        do {
++            let count = try LoginTransferService.importText(Platform.pasteboardString ?? "")
++            ToastCenter.shared.show(count > 0
++                ? String(localized: "已导入 \(count) 个账号，可在列表中启用")
++                : String(localized: "当前账号均已在本机，无需重复导入"))
++        } catch {
++            ToastCenter.shared.show(error.localizedDescription)
++        }
++    }
++
+     private func updateSection() -> SettingsSection {
+         let settings = settings
+         var rows = [
+diff --git a/Sources/Kumone/Core/Storage/LoginTransfer.swift b/Sources/Kumone/Core/Storage/LoginTransfer.swift
+new file mode 100644
+index 0000000..218b6c5
+--- /dev/null
++++ b/Sources/Kumone/Core/Storage/LoginTransfer.swift
+@@ -0,0 +1,94 @@
++import Foundation
++
++/// 一个可随剪贴板搬走的登录账号：平台 + 账号标识 + 凭证。
++/// 与两个存储（网易云 `AccountStore`、酷狗/汽水 `ExtraPlatformAuthStore`）
++/// 的保存记录一一对应，导入导出都经过同一套校验。
++struct LoginTransferAccount: Codable, Equatable, Identifiable {
++    let platform: MusicPlatform
++    let userID: String
++    var nickname: String
++    var avatarURL: String?
++    var vipBadge: String?
++    var credentials: [String: String]
++
++    var id: String { "\(platform.scopePrefix):\(userID)" }
++}
++
++/// 导出/导入共用的交换格式（对照 Antunes 1.1.0 的 `LoginTransfer.swift` 改写）。
++enum LoginTransferService {
++    static let formatID = "kmusic-login"
++    static let version = 1
++    /// 单次导入的上限，防止误贴入超大文本。
++    static let maxAccounts = 100
++    static let maxBytes = 5_000_000
++
++    struct Payload: Codable, Equatable {
++        let format: String
++        let version: Int
++        let accounts: [LoginTransferAccount]
++    }
++
++    enum Failure: LocalizedError {
++        case empty
++        case invalid
++        case limit
++
++        var errorDescription: String? {
++            switch self {
++            case .empty: return "没有可导出的登录数据，请先登录账号。"
++            case .invalid: return "剪贴板中没有有效的 Kmusic 登录数据，或数据版本不受支持。"
++            case .limit: return AccountSlotPolicy.limitReachedMessage
++            }
++        }
++    }
++
++    /// 把本机全部平台已保存的账号打包成 JSON 文本。
++    @MainActor
++    static func exportText() throws -> String {
++        let accounts = AccountStore.shared.loginTransferRecords()
++            + ExtraPlatformAuthStore.shared.loginTransferRecords()
++        guard !accounts.isEmpty else { throw Failure.empty }
++        let payload = Payload(format: formatID, version: version, accounts: accounts)
++        let encoder = JSONEncoder()
++        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
++        return String(decoding: try encoder.encode(payload), as: UTF8.self)
++    }
++
++    /// 解析剪贴板文本：只接受自家 `kmusic-login` v1 格式。
++    private static func decodeAccounts(_ text: String) -> [LoginTransferAccount]? {
++        guard text.utf8.count <= maxBytes else { return nil }
++        guard let payload = try? JSONDecoder().decode(Payload.self, from: Data(text.utf8)),
++              payload.format == formatID, payload.version == version,
++              !payload.accounts.isEmpty, payload.accounts.count <= maxAccounts else {
++            return nil
++        }
++        return payload.accounts
++    }
++
++    /// 校验整包后按平台分发写入；返回新增的账号数，已存在的账号会跳过。
++    @MainActor
++    @discardableResult
++    static func importText(_ text: String) throws -> Int {
++        guard let accounts = decodeAccounts(text) else { throw Failure.invalid }
++
++        var seen = Set<String>()
++        for item in accounts {
++            guard isValid(item), seen.insert(item.id).inserted else { throw Failure.invalid }
++        }
++
++        var imported = 0
++        imported += try AccountStore.shared.importLoginTransfer(accounts.filter { $0.platform == .netease })
++        imported += try ExtraPlatformAuthStore.shared.importLoginTransfer(accounts.filter { $0.platform.isExtraPlatform })
++        return imported
++    }
++
++    private static func isValid(_ item: LoginTransferAccount) -> Bool {
++        guard !item.userID.isEmpty, item.userID != "0", !item.credentials.isEmpty else { return false }
++        switch item.platform {
++        case .netease:
++            return (Int(item.userID) ?? 0) > 0 && item.credentials["MUSIC_U"]?.isEmpty == false
++        case .kugou, .qishui:
++            return ExtraPlatformAuthStore.transferUserID(platform: item.platform, credentials: item.credentials) == item.userID
++        }
++    }
++}

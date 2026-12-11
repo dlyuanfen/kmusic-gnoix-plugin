@@ -1,0 +1,76 @@
+--- a/Sources/Kumone/Features/KumoneRootViewController+iOS.swift
++++ b/Sources/Kumone/Features/KumoneRootViewController+iOS.swift
+@@ -318,10 +318,10 @@
+         Task {
+             await SyncService.shared.start()
+         }
+         Task {
+             await DownloadManager.shared.start()
+             await account.bootstrap()
+-            if settings.autoCheckUpdates, DistributionChannel.current.allowsSelfUpdate {
+-                IOSUpdater.shared.check(interactive: false)
+-            }
++            // Kmusic plugin: no self-update check. Updates are delivered by
++            // the Gnoix host via manifest updateURL; the in-app updater
++            // cannot replace the plugin from inside the host sandbox.
+         }
+     }
+ 
+--- a/Sources/Kumone/Features/Pages/SettingsViewController+iOS.swift
++++ b/Sources/Kumone/Features/Pages/SettingsViewController+iOS.swift
+@@ -83,7 +83,9 @@ final class SettingsViewController: SettingsListController, UIDocumentPickerDele
+         ]))
+         sections.append(syncSection())
+         sections.append(accountSection())
+-        if DistributionChannel.current.allowsSelfUpdate { sections.append(updateSection()) }
++        // Kmusic plugin: update section removed. Self-update is disabled;
++        // updates come from the Gnoix host via manifest updateURL, so the
++        // "启动时自动检查更新" toggle and "检查更新" entry are gone.
+         sections.append(versionSection())
+         return sections
+     }
+@@ -540,27 +542,6 @@ final class SettingsViewController: SettingsListController, UIDocumentPickerDele
+         }
+     }
+ 
+-    private func updateSection() -> SettingsSection {
+-        let settings = settings
+-        var rows = [
+-            toggle("autoUpdate", String(localized: "启动时自动检查更新"), settings.autoCheckUpdates) {
+-                settings.autoCheckUpdates = $0
+-            },
+-            caption("autoUpdateCaption", String(localized: "关闭后启动不再自动弹出更新提示，仍可手动检查更新")),
+-        ]
+-        if DistributionChannel.current == .sideload {
+-            var check = SettingsRow(id: "checkUpdate", title: String(localized: "检查更新"),
+-                                    kind: .button(destructive: false, busy: false) {
+-                                        IOSUpdater.shared.check(interactive: true)
+-                                    })
+-            check.image = "arrow.triangle.2.circlepath"
+-            rows.append(check)
+-            rows.append(caption("checkUpdateCaption",
+-                                String(localized: "装有 TrollStore（巨魔）可在应用内一键自动安装；否则可下载 IPA 用侧载工具重装（登录状态与设置保留）")))
+-        }
+-        return SettingsSection(id: "update", header: String(localized: "更新"), rows: rows)
+-    }
+-
+     private func versionSection() -> SettingsSection {
+         var row = SettingsRow(id: "version", title: "Kumone", kind: .custom(
+             reuseKey: "version",
+--- a/Sources/Kumone/Core/Storage/ReleaseChecker.swift
++++ b/Sources/Kumone/Core/Storage/ReleaseChecker.swift
+@@ -14,7 +14,12 @@
+     static let releasesPage = URL(string: "https://github.com/missuo/kumone/releases/latest")!
+ 
+     static var currentVersion: String {
+-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
++        // Kmusic plugin: read the framework bundle, not Bundle.main (which
++        // is the Gnoix host inside the plugin). Falls back to Bundle.main
++        // for the standalone app, then "0".
++        (Bundle(for: IOSUpdater.self).infoDictionary?["CFBundleShortVersionString"] as? String)
++            ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
++            ?? "0"
+     }
+ 
+     static func latest() async throws -> Release {
+

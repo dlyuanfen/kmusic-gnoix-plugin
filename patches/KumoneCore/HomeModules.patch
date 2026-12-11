@@ -1,0 +1,1841 @@
+diff --git a/Sources/Kumone/Features/Home/KmusicAccountSwitch.swift b/Sources/Kumone/Features/Home/KmusicAccountSwitch.swift
+new file mode 100644
+index 0000000..f6cab06
+--- /dev/null
++++ b/Sources/Kumone/Features/Home/KmusicAccountSwitch.swift
+@@ -0,0 +1,214 @@
++#if os(iOS)
++import Combine
++import UIKit
++
++/// 账号切换 sheet（C6）。
++///
++/// A10 的顶栏胶囊 `KmusicTopNavPill.onSwitchAccount` 原先只切到"我的"
++/// （0.4.0 基线没有多账号切换器，见 A10 VERIFICATION §7-2）；现改接为
++/// 弹本 sheet：已保存账号列表（`ExtraPlatformAuthStore.savedAccounts`）
++/// + 切换 + 退出登录 + 登录入口（三平台登录都保留可用）。
++///
++/// 行结构：
++///   * 当前账号：当前平台 + 昵称/VIP 徽章；附加平台激活时附"退出登录"行，
++///     网易云登录时附"退出网易云登录"行（走 `AccountStore.logout()`）。
++///   * 切换账号：全部已保存的酷狗/汽水账号（当前激活的打勾）+ 网易云一行
++///     （已登录显示昵称，未登录显示"未登录"；点它切回网易云）。
++///   * 登录新账号：酷狗扫码登录 / 汽水扫码登录（推二维码页）/ 网易云登录
++///     （现成的 `LoginViewController`）。
++///
++/// 切换走 `KmusicPlatformSession`（会话恢复在里面，不要在这里另写恢复）。
++
++@MainActor
++final class KmusicAccountSwitchViewController: UITableViewController {
++    private let store = ExtraPlatformAuthStore.shared
++    private let neteaseAccount = AccountStore.shared
++    private var bag = CancellableBag()
++    private var busy = false
++
++    override func viewDidLoad() {
++        super.viewDidLoad()
++        navigationItem.title = String(localized: "切换账号")
++        navigationItem.largeTitleDisplayMode = .never
++        navigationItem.rightBarButtonItem = UIBarButtonItem(
++            systemItem: .done,
++            primaryAction: UIAction { [weak self] _ in self?.dismiss(animated: true) })
++        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "account")
++        coalescedChanges(of: store) { [weak self] in self?.tableView.reloadData() }.store(in: &bag)
++        neteaseAccount.$profile.sinkOnMain { [weak self] _ in self?.tableView.reloadData() }.store(in: &bag)
++    }
++
++    // MARK: - Sections
++
++    private enum Section: Int, CaseIterable { case current, switcher, login }
++
++    override func numberOfSections(in tableView: UITableView) -> Int { Section.allCases.count }
++
++    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
++        switch Section(rawValue: section)! {
++        case .current: return store.isLoggedIn || neteaseAccount.isLoggedIn ? 2 : 1
++        case .switcher: return store.savedAccounts.count + 1
++        case .login: return 3
++        }
++    }
++
++    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
++        switch Section(rawValue: section)! {
++        case .current: return String(localized: "当前账号")
++        case .switcher: return String(localized: "切换账号")
++        case .login: return String(localized: "登录新账号")
++        }
++    }
++
++    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
++        let cell = tableView.dequeueReusableCell(withIdentifier: "account", for: indexPath)
++        var content = cell.defaultContentConfiguration()
++        cell.accessoryType = .none
++        cell.tintColor = NativeTheme.accent
++        switch Section(rawValue: indexPath.section)! {
++        case .current:
++            if indexPath.row == 0 {
++                content.text = currentAccountTitle()
++                content.secondaryText = currentAccountSubtitle()
++                content.image = UIImage(systemName: "person.crop.circle.fill")
++            } else {
++                content.text = store.isLoggedIn
++                    ? String(localized: "退出登录")
++                    : String(localized: "退出网易云登录")
++                content.textProperties.color = .systemRed
++            }
++        case .switcher:
++            if indexPath.row < store.savedAccounts.count {
++                let account = store.savedAccounts[indexPath.row]
++                content.text = account.nickname.isEmpty
++                    ? "\(account.platform.displayName) \(account.userID)" : account.nickname
++                content.secondaryText = account.vipBadge.isEmpty
++                    ? account.platform.displayName : account.vipBadge
++                content.image = UIImage(systemName: account.platform == .kugou ? "music.note" : "drop.fill")
++                if account.id == store.activeAccountID { cell.accessoryType = .checkmark }
++            } else {
++                content.text = neteaseAccount.isLoggedIn
++                    ? (neteaseAccount.profile?.nickname ?? String(localized: "网易云音乐"))
++                    : String(localized: "网易云音乐（未登录）")
++                content.secondaryText = String(localized: "网易云音乐")
++                content.image = UIImage(systemName: "music.note.list")
++                if store.activePlatform == .netease { cell.accessoryType = .checkmark }
++            }
++        case .login:
++            switch indexPath.row {
++            case 0:
++                content.text = String(localized: "酷狗音乐扫码登录")
++                content.image = UIImage(systemName: "qrcode")
++            case 1:
++                content.text = String(localized: "汽水音乐扫码登录")
++                content.image = UIImage(systemName: "qrcode")
++            default:
++                content.text = String(localized: "网易云音乐登录")
++                content.image = UIImage(systemName: "person.crop.circle")
++            }
++        }
++        cell.contentConfiguration = content
++        return cell
++    }
++
++    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
++        tableView.deselectRow(at: indexPath, animated: true)
++        guard !busy else { return }
++        switch Section(rawValue: indexPath.section)! {
++        case .current:
++            if indexPath.row == 1 { logoutCurrent() }
++        case .switcher:
++            if indexPath.row < store.savedAccounts.count {
++                switchToSavedAccount(store.savedAccounts[indexPath.row])
++            } else {
++                switchToNetease()
++            }
++        case .login:
++            switch indexPath.row {
++            case 0: navigationController?.pushViewController(KmusicKugouLoginViewController(), animated: true)
++            case 1: navigationController?.pushViewController(KmusicQishuiLoginViewController(), animated: true)
++            default: present(LoginViewController(), animated: true)
++            }
++        }
++    }
++
++    // MARK: - Current account text
++
++    private func currentAccountTitle() -> String {
++        switch store.activePlatform {
++        case .qishui, .kugou:
++            return store.nickname.isEmpty
++                ? "\(store.activePlatform.displayName) \(store.userID)" : store.nickname
++        case .netease:
++            return neteaseAccount.profile?.nickname ?? String(localized: "网易云音乐")
++        }
++    }
++
++    private func currentAccountSubtitle() -> String {
++        switch store.activePlatform {
++        case .qishui, .kugou:
++            return store.vipBadge.isEmpty ? store.activePlatform.displayName : store.vipBadge
++        case .netease:
++            return neteaseAccount.isLoggedIn
++                ? String(localized: "网易云音乐") : String(localized: "未登录")
++        }
++    }
++
++    // MARK: - Actions
++
++    private func switchToSavedAccount(_ account: ExtraPlatformAuthStore.SavedAccountSummary) {
++        guard account.id != store.activeAccountID else { dismiss(animated: true); return }
++        setBusy(true)
++        Task { [weak self] in
++            guard let self else { return }
++            do {
++                try await KmusicPlatformSession.switchToSavedAccount(id: account.id)
++                self.dismiss(animated: true)
++            } catch {
++                self.setBusy(false)
++                self.showError(error)
++            }
++        }
++    }
++
++    private func switchToNetease() {
++        guard store.activePlatform != .netease else { dismiss(animated: true); return }
++        KmusicPlatformSession.switchToNetease()
++        dismiss(animated: true)
++    }
++
++    private func logoutCurrent() {
++        if store.isLoggedIn {
++            KmusicPlatformSession.logoutActiveExtraAccount()
++            tableView.reloadData()
++            return
++        }
++        setBusy(true)
++        Task { [weak self] in
++            guard let self else { return }
++            do {
++                try await self.neteaseAccount.logout()
++                self.setBusy(false)
++                self.tableView.reloadData()
++            } catch {
++                self.setBusy(false)
++                self.showError(error)
++            }
++        }
++    }
++
++    private func setBusy(_ value: Bool) {
++        busy = value
++        navigationItem.rightBarButtonItem?.isEnabled = !value
++        tableView.isUserInteractionEnabled = !value
++    }
++
++    private func showError(_ error: Error) {
++        let alert = UIAlertController(title: String(localized: "切换失败"),
++                                      message: error.localizedDescription,
++                                      preferredStyle: .alert)
++        alert.addAction(UIAlertAction(title: String(localized: "好"), style: .default))
++        present(alert, animated: true)
++    }
++}
++#endif
+diff --git a/Sources/Kumone/Features/Home/KmusicHomeContainer+iOS.swift b/Sources/Kumone/Features/Home/KmusicHomeContainer+iOS.swift
+new file mode 100644
+index 0000000..eb470bc
+--- /dev/null
++++ b/Sources/Kumone/Features/Home/KmusicHomeContainer+iOS.swift
+@@ -0,0 +1,143 @@
++#if os(iOS)
++import Combine
++import UIKit
++
++/// 平台主页容器 + 平台会话切换（C6）。
++///
++/// 表现层方案 (b)（KMUSIC_PREP §2d）：按平台切不同的 ViewController，在
++/// `IOSPhoneShellController` 层按 `activePlatform` 切换。落点是 home tab 的
++/// 栈根：`IOSPhoneShellController.rootController(for: .home)` 返回本容器，
++/// 容器内嵌当前平台的主页（汽水 `QishuiHomeViewController` /
++/// 酷狗 `KugouHomeViewController` / 网易云沿用现有的 `HomeViewController`，
++/// 一个字不动）；订阅 B2 的 `activePlatformDidChangeNotification` 换子 VC。
++/// iPad 的 `IOSSplitShellController` 仍用原 `HomeViewController`，不在本
++/// 补丁范围（手机是用户唯一测试设备）。
++
++@MainActor
++final class KmusicHomeContainerViewController: UIViewController {
++    private var child: UIViewController?
++    private var currentPlatform: MusicPlatform?
++    private var bag = CancellableBag()
++
++    override func viewDidLoad() {
++        super.viewDidLoad()
++        // 本容器是导航栈根，导航栏标题由它定：空标题 + 不用大标题，
++        // 与 A10 去掉主页"推荐"一致；子 VC 的 navigationItem 不起作用。
++        navigationItem.title = ""
++        navigationItem.largeTitleDisplayMode = .never
++        view.backgroundColor = .systemBackground
++
++        // 启动时恢复当前平台的 API 会话（C3 未决 #3 的归属点见下）。
++        KmusicPlatformSession.restoreCurrentPlatformSession()
++        installChild(for: ExtraPlatformAuthStore.shared.currentPlatform())
++        // Combine 订阅（不用 `addObserver` 的 @Sendable 闭包，避免 Swift 6
++        // 下捕获 @MainActor 的 self 报错）；`bag` 随容器释放自动取消订阅。
++        NotificationCenter.default
++            .publisher(for: ExtraPlatformAuthStore.activePlatformDidChangeNotification)
++            .sinkOnMain { [weak self] note in
++                guard let self else { return }
++                let raw = note.userInfo?[ExtraPlatformAuthStore.activePlatformUserInfoKey] as? String
++                let platform = raw.flatMap(MusicPlatform.init(rawValue:)) ?? .netease
++                self.installChild(for: platform)
++            }
++            .store(in: &bag)
++    }
++
++    private func installChild(for platform: MusicPlatform) {
++        guard platform != currentPlatform else { return }
++        currentPlatform = platform
++        let next: UIViewController
++        switch platform {
++        case .qishui: next = QishuiHomeViewController()
++        case .kugou: next = KugouHomeViewController()
++        case .netease: next = HomeViewController()
++        }
++        if let old = child {
++            old.willMove(toParent: nil)
++            old.view.removeFromSuperview()
++            old.removeFromParent()
++        }
++        child = next
++        addChild(next)
++        view.addSubview(next.view)
++        next.view.translatesAutoresizingMaskIntoConstraints = false
++        NSLayoutConstraint.activate([
++            next.view.topAnchor.constraint(equalTo: view.topAnchor),
++            next.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
++            next.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
++            next.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
++        ])
++        next.didMove(toParent: self)
++    }
++}
++
++/// 平台切换时的会话恢复（C3 未决 #3：切回账号的会话恢复归属 C6 切换流程）。
++///
++/// 规则：
++///   * 切到汽水：调 `QishuiMusicAPI.restoreActiveSession()`（从 store 的
++///     `activeCredentials()` 恢复内存会话，失败返 false 不抛错）。
++///   * 切到酷狗：调 `KugouMusicAuth.restore`（只写内存，须从 store 凭证恢复，
++///     按 C4 的 D-7）+ `KugouMusicAPI.connectToRouter()` 接线。
++///   * 切到网易云：沿用现有 `AccountStore` 会话，什么都不做。
++///   * 切走前先清掉离场平台的 API 会话：酷狗侧没有订阅切换通知（C4 只在
++///     注释里写了"或订阅"，实际未订阅），不清会残留旧账号会话；汽水侧
++///     C3 已订阅通知清会话（幂等），这里再清一次也无害。
++///   * router 接线（`qishuiAPI` / `kugouAPI`）同样在这里补齐：C3 的补丁
++///     没有任何地方给 `ExtraPlatformRouter.shared.qishuiAPI` 赋值，C4 的
++///     `connectToRouter()` 也只在登录成功后调一次；启动/切号时由这里重申，
++///     未接线时 router 会抛 `unsupported`，不可漏。
++@MainActor
++enum KmusicPlatformSession {
++    /// 启动 / 容器创建时调用：接线两个 router 入口并恢复当前平台会话。
++    static func restoreCurrentPlatformSession() {
++        ExtraPlatformRouter.shared.qishuiAPI = QishuiMusicAPI.shared
++        KugouMusicAPI.connectToRouter()
++        restoreSession(for: ExtraPlatformAuthStore.shared.currentPlatform())
++    }
++
++    /// 切到一个已保存的附加平台账号：先清离场会话，再换 store 记录，
++    /// 再恢复目标平台会话。store 的 `switchAccount` 成功后发通知，
++    /// 容器收到后换主页子 VC。
++    static func switchToSavedAccount(id: String) async throws {
++        clearOutgoingSession(for: ExtraPlatformAuthStore.shared.currentPlatform())
++        try await ExtraPlatformAuthStore.shared.switchAccount(id)
++        restoreCurrentPlatformSession()
++    }
++
++    /// 切回网易云：停用附加平台激活态（记录保留），会话沿用 `AccountStore`。
++    static func switchToNetease() {
++        clearOutgoingSession(for: ExtraPlatformAuthStore.shared.currentPlatform())
++        ExtraPlatformAuthStore.shared.switchToNetease()
++    }
++
++    /// 退出当前激活的附加平台账号：先清 API 会话，再删 store 记录回网易云。
++    static func logoutActiveExtraAccount() {
++        clearOutgoingSession(for: ExtraPlatformAuthStore.shared.currentPlatform())
++        ExtraPlatformAuthStore.shared.logout()
++    }
++
++    private static func restoreSession(for platform: MusicPlatform) {
++        switch platform {
++        case .qishui:
++            _ = QishuiMusicAPI.shared.restoreActiveSession()
++        case .kugou:
++            if let credentials = ExtraPlatformAuthStore.shared.activeCredentials() {
++                KugouMusicAuth.shared.restore(credentials)
++            }
++        case .netease:
++            break
++        }
++    }
++
++    private static func clearOutgoingSession(for platform: MusicPlatform) {
++        switch platform {
++        case .qishui:
++            QishuiMusicAPI.shared.logout()
++        case .kugou:
++            KugouMusicAuth.shared.logout()
++        case .netease:
++            break
++        }
++    }
++}
++#endif
+diff --git a/Sources/Kumone/Features/Home/KmusicHomeShared.swift b/Sources/Kumone/Features/Home/KmusicHomeShared.swift
+new file mode 100644
+index 0000000..f07b54a
+--- /dev/null
++++ b/Sources/Kumone/Features/Home/KmusicHomeShared.swift
+@@ -0,0 +1,350 @@
++#if os(iOS)
++import UIKit
++
++/// Kmusic 附加平台主页共用的轻量 UIKit 构件（C6）。
++///
++/// 0.4.0 的 `CoverCardCell` / `SectionHeaderView` 是 `UICollectionView` 的
++/// 配套件，不适合直接塞进 `UIScrollView + UIStackView` 的主页；这里用
++/// `ArtworkImageView`（上游自带 `ImageCache`，无需另写图片加载）拼三件套：
++/// 封面卡片、歌曲行、歌曲列表页。全部走 `NativeTheme.accent`，不写死色值。
++/// 不含任何 SwiftUI（0.4.0 全仓无 SwiftUI 导入，见 KMUSIC_PREP §2d）。
++
++/// 标题行：`title2` 级半粗体，替代 `SectionHeaderView`（那是 collection 的
++/// supplementary view，进不了 stack）。
++func kmusicSectionLabel(_ title: String) -> UILabel {
++    let label = UILabel()
++    label.text = title
++    label.font = .systemFont(ofSize: 20, weight: .semibold)
++    label.textColor = .label
++    label.accessibilityTraits = .header
++    return label
++}
++
++/// 横向架子的水平间距（与 `BrowseLayout.shelf` 的默认 spacing 一致）。
++private enum KmusicHomeMetrics {
++    static let shelfSpacing: CGFloat = 16
++    static let cardWidth: CGFloat = 140
++}
++
++/// 一张方形封面 + 标题 + 副标题的卡片（歌单/电台/榜单共用）。
++/// 点按走 `onTap`；无 `destination` 的卡片不要用它（点按无去处）。
++final class KmusicCoverCardView: UIControl {
++    var onTap: (() -> Void)?
++
++    private let artwork = ArtworkImageView()
++    private let titleLabel = UILabel()
++    private let subtitleLabel = UILabel()
++
++    init(coverURL: URL?, title: String, subtitle: String?, width: CGFloat = KmusicHomeMetrics.cardWidth) {
++        super.init(frame: .zero)
++        translatesAutoresizingMaskIntoConstraints = false
++        isAccessibilityElement = true
++        accessibilityLabel = title
++        accessibilityTraits = .button
++
++        artwork.shape = .rounded(Theme.Radius.standard)
++        artwork.translatesAutoresizingMaskIntoConstraints = false
++        // `ArtworkImageView` 是 UIView（默认可交互），会截获卡片的点按；
++        // 卡片本身是 UIControl，封面只负责显示。
++        artwork.isUserInteractionEnabled = false
++        artwork.setURL(coverURL)
++        addSubview(artwork)
++
++        titleLabel.text = title
++        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
++        titleLabel.textColor = .label
++        titleLabel.numberOfLines = 1
++        titleLabel.translatesAutoresizingMaskIntoConstraints = false
++        addSubview(titleLabel)
++
++        subtitleLabel.text = subtitle
++        subtitleLabel.font = .systemFont(ofSize: 13, weight: .regular)
++        subtitleLabel.textColor = .secondaryLabel
++        subtitleLabel.numberOfLines = 1
++        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
++        addSubview(subtitleLabel)
++
++        NSLayoutConstraint.activate([
++            widthAnchor.constraint(equalToConstant: width),
++            artwork.topAnchor.constraint(equalTo: topAnchor),
++            artwork.leadingAnchor.constraint(equalTo: leadingAnchor),
++            artwork.trailingAnchor.constraint(equalTo: trailingAnchor),
++            artwork.heightAnchor.constraint(equalTo: artwork.widthAnchor),
++            titleLabel.topAnchor.constraint(equalTo: artwork.bottomAnchor, constant: 6),
++            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor),
++            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor),
++            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
++            subtitleLabel.leadingAnchor.constraint(equalTo: leadingAnchor),
++            subtitleLabel.trailingAnchor.constraint(equalTo: trailingAnchor),
++            subtitleLabel.bottomAnchor.constraint(equalTo: bottomAnchor),
++        ])
++        addTarget(self, action: #selector(didTap), for: .touchUpInside)
++    }
++
++    @available(*, unavailable)
++    required init?(coder: NSCoder) { fatalError() }
++
++    @objc private func didTap() { onTap?() }
++}
++
++/// 一行歌曲：52pt 封面 + 歌名 + 歌手/时长（对标 3.1 `ExtraSongShelf` 的行）。
++final class KmusicSongRowView: UIControl {
++    var onTap: (() -> Void)?
++
++    private let artwork = ArtworkImageView()
++    private let titleLabel = UILabel()
++    private let subtitleLabel = UILabel()
++
++    init(track: Track, width: CGFloat = 300) {
++        super.init(frame: .zero)
++        translatesAutoresizingMaskIntoConstraints = false
++        isAccessibilityElement = true
++        accessibilityLabel = "\(track.name)，\(track.artistNames)"
++        accessibilityTraits = .button
++
++        artwork.shape = .rounded(Theme.Radius.small)
++        artwork.translatesAutoresizingMaskIntoConstraints = false
++        artwork.isUserInteractionEnabled = false
++        artwork.setURL(track.album.picUrl.flatMap(URL.init(string:)))
++        addSubview(artwork)
++
++        titleLabel.text = track.name
++        titleLabel.font = .systemFont(ofSize: 15, weight: .medium)
++        titleLabel.textColor = .label
++        titleLabel.numberOfLines = 1
++        titleLabel.translatesAutoresizingMaskIntoConstraints = false
++        addSubview(titleLabel)
++
++        let minutes = track.durationMS / 60_000
++        let seconds = (track.durationMS / 1000) % 60
++        subtitleLabel.text = "\(track.artistNames) · \(minutes):\(String(format: "%02d", seconds))"
++        subtitleLabel.font = .systemFont(ofSize: 13, weight: .regular)
++        subtitleLabel.textColor = .secondaryLabel
++        subtitleLabel.numberOfLines = 1
++        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
++        addSubview(subtitleLabel)
++
++        NSLayoutConstraint.activate([
++            widthAnchor.constraint(equalToConstant: width),
++            heightAnchor.constraint(equalToConstant: 52),
++            artwork.topAnchor.constraint(equalTo: topAnchor),
++            artwork.leadingAnchor.constraint(equalTo: leadingAnchor),
++            artwork.bottomAnchor.constraint(equalTo: bottomAnchor),
++            artwork.widthAnchor.constraint(equalToConstant: 52),
++            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 6),
++            titleLabel.leadingAnchor.constraint(equalTo: artwork.trailingAnchor, constant: 12),
++            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor),
++            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 3),
++            subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
++            subtitleLabel.trailingAnchor.constraint(equalTo: trailingAnchor),
++        ])
++        addTarget(self, action: #selector(didTap), for: .touchUpInside)
++    }
++
++    @available(*, unavailable)
++    required init?(coder: NSCoder) { fatalError() }
++
++    @objc private func didTap() { onTap?() }
++}
++
++/// 横向歌曲架（对标 3.1 `ExtraSongShelf`）：每列 3 首，横向滚动，最多 18 首。
++/// 点一行即 `PlayerService.play(tracks:source:startAt:)` 从该首播起。
++final class KmusicSongShelfView: UIView {
++    init(title: String, tracks: [Track]) {
++        super.init(frame: .zero)
++        translatesAutoresizingMaskIntoConstraints = false
++
++        let header = kmusicSectionLabel(title)
++        header.translatesAutoresizingMaskIntoConstraints = false
++        addSubview(header)
++
++        let columns = stride(from: 0, to: min(tracks.count, 18), by: 3).map {
++            Array(tracks[$0..<min($0 + 3, min(tracks.count, 18))])
++        }
++        let rowStack = UIStackView()
++        rowStack.axis = .horizontal
++        rowStack.spacing = KmusicHomeMetrics.shelfSpacing
++        rowStack.alignment = .top
++        rowStack.translatesAutoresizingMaskIntoConstraints = false
++        for group in columns {
++            let column = UIStackView()
++            column.axis = .vertical
++            column.spacing = 10
++            column.alignment = .leading
++            for track in group {
++                let row = KmusicSongRowView(track: track)
++                row.onTap = { PlayerService.shared.play(tracks: tracks, source: .none, startAt: track) }
++                column.addArrangedSubview(row)
++            }
++            rowStack.addArrangedSubview(column)
++        }
++        let scroller = UIScrollView()
++        scroller.showsHorizontalScrollIndicator = false
++        scroller.translatesAutoresizingMaskIntoConstraints = false
++        scroller.addSubview(rowStack)
++        addSubview(scroller)
++
++        NSLayoutConstraint.activate([
++            header.topAnchor.constraint(equalTo: topAnchor),
++            header.leadingAnchor.constraint(equalTo: leadingAnchor),
++            header.trailingAnchor.constraint(equalTo: trailingAnchor),
++            scroller.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 12),
++            scroller.leadingAnchor.constraint(equalTo: leadingAnchor),
++            scroller.trailingAnchor.constraint(equalTo: trailingAnchor),
++            scroller.bottomAnchor.constraint(equalTo: bottomAnchor),
++            rowStack.topAnchor.constraint(equalTo: scroller.contentLayoutGuide.topAnchor),
++            rowStack.leadingAnchor.constraint(equalTo: scroller.contentLayoutGuide.leadingAnchor),
++            rowStack.trailingAnchor.constraint(equalTo: scroller.contentLayoutGuide.trailingAnchor),
++            rowStack.bottomAnchor.constraint(equalTo: scroller.contentLayoutGuide.bottomAnchor),
++            rowStack.heightAnchor.constraint(equalTo: scroller.frameLayoutGuide.heightAnchor),
++        ])
++    }
++
++    @available(*, unavailable)
++    required init?(coder: NSCoder) { fatalError() }
++}
++
++/// 横向封面架（歌单/电台/榜单共用）：一排 `KmusicCoverCardView`，横向滚动。
++final class KmusicCoverShelfView: UIView {
++    init(title: String, cards: [KmusicCoverCardView]) {
++        super.init(frame: .zero)
++        translatesAutoresizingMaskIntoConstraints = false
++
++        let header = kmusicSectionLabel(title)
++        header.translatesAutoresizingMaskIntoConstraints = false
++        addSubview(header)
++
++        let rowStack = UIStackView(arrangedSubviews: cards)
++        rowStack.axis = .horizontal
++        rowStack.spacing = KmusicHomeMetrics.shelfSpacing
++        rowStack.alignment = .top
++        rowStack.translatesAutoresizingMaskIntoConstraints = false
++        let scroller = UIScrollView()
++        scroller.showsHorizontalScrollIndicator = false
++        scroller.translatesAutoresizingMaskIntoConstraints = false
++        scroller.addSubview(rowStack)
++        addSubview(scroller)
++
++        NSLayoutConstraint.activate([
++            header.topAnchor.constraint(equalTo: topAnchor),
++            header.leadingAnchor.constraint(equalTo: leadingAnchor),
++            header.trailingAnchor.constraint(equalTo: trailingAnchor),
++            scroller.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 12),
++            scroller.leadingAnchor.constraint(equalTo: leadingAnchor),
++            scroller.trailingAnchor.constraint(equalTo: trailingAnchor),
++            scroller.bottomAnchor.constraint(equalTo: bottomAnchor),
++            rowStack.topAnchor.constraint(equalTo: scroller.contentLayoutGuide.topAnchor),
++            rowStack.leadingAnchor.constraint(equalTo: scroller.contentLayoutGuide.leadingAnchor),
++            rowStack.trailingAnchor.constraint(equalTo: scroller.contentLayoutGuide.trailingAnchor),
++            rowStack.bottomAnchor.constraint(equalTo: scroller.contentLayoutGuide.bottomAnchor),
++            rowStack.heightAnchor.constraint(equalTo: scroller.frameLayoutGuide.heightAnchor),
++        ])
++    }
++
++    @available(*, unavailable)
++    required init?(coder: NSCoder) { fatalError() }
++}
++
++/// 歌曲列表页：榜单等没有现成 `Destination` 的详情入口用它。
++/// `loader` 由调用方提供（例如酷狗榜单走 C4 的 `playlistTracks` 直调，
++/// 见 `KugouHomeViewController` 的 D-4 绕法）；点一行从该首播起整单。
++@MainActor
++final class KmusicTrackListViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
++    private let loader: () async throws -> [Track]
++    private var tracks: [Track] = []
++    private let tableView = UITableView(frame: .zero, style: .plain)
++    private let stateLabel = UILabel()
++    private let retryButton = UIButton(type: .system)
++    private var loadTask: Task<Void, Never>?
++
++    init(title: String, loader: @escaping () async throws -> [Track]) {
++        self.loader = loader
++        super.init(nibName: nil, bundle: nil)
++        navigationItem.title = title
++        navigationItem.largeTitleDisplayMode = .never
++    }
++
++    @available(*, unavailable)
++    required init?(coder: NSCoder) { fatalError() }
++
++    override func viewDidLoad() {
++        super.viewDidLoad()
++        view.backgroundColor = .systemBackground
++        tableView.dataSource = self
++        tableView.delegate = self
++        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "track")
++        tableView.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(tableView)
++        stateLabel.textAlignment = .center
++        stateLabel.textColor = .secondaryLabel
++        stateLabel.numberOfLines = 0
++        stateLabel.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(stateLabel)
++        retryButton.setTitle(String(localized: "重试"), for: .normal)
++        retryButton.addAction(UIAction { [weak self] _ in self?.reload() }, for: .touchUpInside)
++        retryButton.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(retryButton)
++        NSLayoutConstraint.activate([
++            tableView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
++            tableView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
++            tableView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
++            tableView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
++            stateLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
++            stateLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -20),
++            stateLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 32),
++            stateLabel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -32),
++            retryButton.topAnchor.constraint(equalTo: stateLabel.bottomAnchor, constant: 12),
++            retryButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
++        ])
++        reload()
++    }
++
++    deinit { loadTask?.cancel() }
++
++    private func reload() {
++        loadTask?.cancel()
++        stateLabel.text = String(localized: "正在加载…")
++        stateLabel.isHidden = false
++        retryButton.isHidden = true
++        tableView.isHidden = true
++        loadTask = Task { [weak self] in
++            guard let self else { return }
++            do {
++                let loaded = try await self.loader()
++                guard !Task.isCancelled else { return }
++                self.tracks = loaded
++                self.tableView.reloadData()
++                self.tableView.isHidden = loaded.isEmpty
++                self.stateLabel.isHidden = !loaded.isEmpty
++                self.retryButton.isHidden = !loaded.isEmpty
++                if loaded.isEmpty { self.stateLabel.text = String(localized: "这里还没有歌曲") }
++            } catch {
++                guard !Task.isCancelled else { return }
++                self.stateLabel.text = error.localizedDescription
++                self.stateLabel.isHidden = false
++                self.retryButton.isHidden = false
++                self.tableView.isHidden = true
++            }
++        }
++    }
++
++    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { tracks.count }
++
++    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
++        let track = tracks[indexPath.row]
++        let cell = tableView.dequeueReusableCell(withIdentifier: "track", for: indexPath)
++        var content = cell.defaultContentConfiguration()
++        content.text = track.name
++        let minutes = track.durationMS / 60_000
++        let seconds = (track.durationMS / 1000) % 60
++        content.secondaryText = "\(track.artistNames) · \(minutes):\(String(format: "%02d", seconds))"
++        cell.contentConfiguration = content
++        return cell
++    }
++
++    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
++        tableView.deselectRow(at: indexPath, animated: true)
++        PlayerService.shared.play(tracks: tracks, source: .none, startAt: tracks[indexPath.row])
++    }
++}
++#endif
+diff --git a/Sources/Kumone/Features/Home/KmusicPlatformLogin.swift b/Sources/Kumone/Features/Home/KmusicPlatformLogin.swift
+new file mode 100644
+index 0000000..d5dd593
+--- /dev/null
++++ b/Sources/Kumone/Features/Home/KmusicPlatformLogin.swift
+@@ -0,0 +1,340 @@
++#if os(iOS)
++import Combine
++import CoreImage
++import UIKit
++import WebKit
++
++/// 酷狗 / 汽水扫码登录页（UIKit，C6）。
++///
++/// C3/C4 把登录 UI 留给了本组；登录逻辑照搬 3.1
++/// `ExtraPlatformLoginView`（`loginKugou` / `loginQishui` / `complete`）：
++///   * 二维码是本地用 `CIFilter.qrCodeGenerator()` 由扫码 URL 生成的
++///     （3.1 `makeQRImage` 同款；不要用汽水 `QRCode.image` 的服务端位图，
++///     C3 注释写明它编码的是已下线的 sdk-next 网页）。
++///   * 约每 3 秒轮询一次；酷狗失败累计 15 次后报错退出（3.1 同款阈值）。
++///   * 登录成功后经 `ExtraPlatformAuthStore.saveAndActivate` 落盘并切
++///     `activePlatform`、发通知、主页重载；再恢复自家 API 会话
++///     （汽水 `restoreActiveSession()`、酷狗 `KugouMusicAuth.restore` +
++///     `KugouMusicAPI.connectToRouter()`，顺序按 C4 §6.2：先落盘后恢复）。
++///
++/// 汽水安全验证：`pollQRCode` 在需要验证时把 `QishuiMusicAPI` 的
++/// `verificationWebView`（`@Published`）置上，验证完再清掉；本页订阅它，
++/// 非空时模态弹出 `WKWebView` 容器（3.1 的
++/// `QishuiSecurityVerificationSheet` 的 UIKit 版），为空时收起。
++/// 取消验证调 `cancelVerification()`，关闭登录页调 `cancelLogin()`。
++
++/// 本地生成二维码图（3.1 `makeQRImage` 同款）。
++private enum KmusicQRImage {
++    static func make(from text: String) -> UIImage? {
++        let filter = CIFilter.qrCodeGenerator()
++        filter.message = Data(text.utf8)
++        guard let output = filter.outputImage?.transformed(by: .init(scaleX: 8, y: 8)),
++              let cg = CIContext().createCGImage(output, from: output.extent) else { return nil }
++        return UIImage(cgImage: cg)
++    }
++}
++
++@MainActor
++private final class KmusicQRLoginViewController: UIViewController {
++    enum Platform { case kugou, qishui }
++
++    private let platform: Platform
++    private var bag = CancellableBag()
++    private var loginTask: Task<Void, Never>?
++    private var presentedVerification: UIViewController?
++
++    private let qrImageView = UIImageView()
++    private let statusLabel = UILabel()
++    private let spinner = UIActivityIndicatorView(style: .large)
++    private let refreshButton = UIButton(type: .system)
++
++    init(platform: Platform) {
++        self.platform = platform
++        super.init(nibName: nil, bundle: nil)
++        navigationItem.title = platform == .kugou
++            ? String(localized: "酷狗音乐扫码登录") : String(localized: "汽水音乐扫码登录")
++        navigationItem.largeTitleDisplayMode = .never
++    }
++
++    @available(*, unavailable)
++    required init?(coder: NSCoder) { fatalError() }
++
++    override func viewDidLoad() {
++        super.viewDidLoad()
++        view.backgroundColor = .systemBackground
++        navigationItem.leftBarButtonItem = UIBarButtonItem(
++            systemItem: .cancel,
++            primaryAction: UIAction { [weak self] _ in self?.cancel() })
++
++        qrImageView.contentMode = .scaleAspectFit
++        qrImageView.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(qrImageView)
++        statusLabel.textAlignment = .center
++        statusLabel.textColor = .secondaryLabel
++        statusLabel.numberOfLines = 0
++        statusLabel.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(statusLabel)
++        spinner.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(spinner)
++        refreshButton.setTitle(String(localized: "刷新二维码"), for: .normal)
++        refreshButton.addAction(UIAction { [weak self] _ in self?.start() }, for: .touchUpInside)
++        refreshButton.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(refreshButton)
++        NSLayoutConstraint.activate([
++            qrImageView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 40),
++            qrImageView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
++            qrImageView.widthAnchor.constraint(equalToConstant: 220),
++            qrImageView.heightAnchor.constraint(equalToConstant: 220),
++            statusLabel.topAnchor.constraint(equalTo: qrImageView.bottomAnchor, constant: 24),
++            statusLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 32),
++            statusLabel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -32),
++            spinner.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 16),
++            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
++            refreshButton.topAnchor.constraint(equalTo: spinner.bottomAnchor, constant: 16),
++            refreshButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
++        ])
++
++        if platform == .qishui {
++            // 安全验证页出现/消失时弹起/收起 WKWebView 容器。
++            QishuiMusicAPI.shared.$verificationWebView
++                .receive(on: DispatchQueue.main)
++                .sink { [weak self] webView in self?.showVerification(webView) }
++                .store(in: &bag)
++        }
++        start()
++    }
++
++    deinit { loginTask?.cancel() }
++
++    private func cancel() {
++        loginTask?.cancel()
++        if platform == .qishui {
++            QishuiMusicAPI.shared.cancelLogin()
++            presentedVerification?.dismiss(animated: false)
++        }
++        dismiss(animated: true)
++    }
++
++    private func start() {
++        loginTask?.cancel()
++        qrImageView.image = nil
++        statusLabel.text = String(localized: "正在生成二维码…")
++        spinner.startAnimating()
++        refreshButton.isHidden = true
++        loginTask = Task { [weak self] in
++            guard let self else { return }
++            switch self.platform {
++            case .kugou: await self.loginKugou()
++            case .qishui: await self.loginQishui()
++            }
++        }
++    }
++
++    private func setStatus(_ text: String) {
++        statusLabel.text = text
++    }
++
++    private func fail(_ text: String) {
++        spinner.stopAnimating()
++        setStatus(text)
++        refreshButton.isHidden = false
++    }
++
++    // MARK: - 酷狗（3.1 `loginKugou` 同款流程）
++
++    private func loginKugou() async {
++        do {
++            let qr = try await KugouMusicAPI.shared.qrKey()
++            try Task.checkCancellation()
++            qrImageView.image = KmusicQRImage.make(from: qr.url)
++            spinner.stopAnimating()
++            setStatus(String(localized: "等待使用酷狗音乐扫码"))
++            var failures = 0
++            while !Task.isCancelled {
++                try await Task.sleep(for: .seconds(3))
++                do {
++                    let state = try await KugouMusicAPI.shared.pollQR(key: qr.key)
++                    failures = 0
++                    switch state {
++                    case .waiting:
++                        setStatus(String(localized: "等待使用酷狗音乐扫码"))
++                    case .scanned:
++                        setStatus(String(localized: "已扫码，请在酷狗音乐中确认"))
++                    case .expired:
++                        fail(String(localized: "二维码已过期，请刷新"))
++                        return
++                    case .error(let message):
++                        fail(message)
++                        return
++                    case .success(let credentials):
++                        await complete(platform: .kugou, credentials: credentials)
++                        return
++                    }
++                } catch is CancellationError {
++                    return
++                } catch {
++                    failures += 1
++                    if failures >= 15 { throw error }
++                }
++            }
++        } catch is CancellationError {
++            return
++        } catch {
++            if !Task.isCancelled { fail(error.localizedDescription) }
++        }
++    }
++
++    // MARK: - 汽水（3.1 `loginQishui` 同款流程）
++
++    private func loginQishui() async {
++        do {
++            let qr = try await QishuiMusicAPI.shared.qrCode()
++            try Task.checkCancellation()
++            // 扫码内容是 `scanURL`（见文件头注释），不是 `qr.image`。
++            qrImageView.image = KmusicQRImage.make(from: qr.scanURL.absoluteString)
++            spinner.stopAnimating()
++            setStatus(String(localized: "等待使用汽水音乐扫码"))
++            while !Task.isCancelled {
++                try await Task.sleep(for: .seconds(3))
++                if QishuiMusicAPI.shared.isQRCodeExpired(token: qr.token) {
++                    fail(String(localized: "二维码已过期，请刷新"))
++                    return
++                }
++                let state = try await QishuiMusicAPI.shared.pollQRCode(token: qr.token)
++                try Task.checkCancellation()
++                switch state {
++                case .waiting:
++                    setStatus(String(localized: "等待使用汽水音乐扫码"))
++                case .scanned:
++                    setStatus(String(localized: "已扫码，请在汽水音乐中确认"))
++                case .processing:
++                    setStatus(String(localized: "正在完成登录，请稍候…"))
++                case .expired:
++                    fail(String(localized: "二维码已过期，请刷新"))
++                    return
++                case .confirmed(let credentials):
++                    await complete(platform: .qishui, credentials: credentials)
++                    return
++                }
++            }
++        } catch is CancellationError {
++            return
++        } catch {
++            if !Task.isCancelled { fail(error.localizedDescription) }
++        }
++    }
++
++    // MARK: - 安全验证（汽水）
++
++    private func showVerification(_ webView: WKWebView?) {
++        if let webView {
++            guard presentedVerification == nil else { return }
++            let container = KmusicVerificationViewController(webView: webView) { [weak self] in
++                QishuiMusicAPI.shared.cancelVerification()
++                self?.presentedVerification = nil
++            }
++            // 包一层导航栏，否则标题与取消按钮无处显示。
++            let nav = UINavigationController(rootViewController: container)
++            presentedVerification = nav
++            present(nav, animated: true)
++        } else if let container = presentedVerification {
++            presentedVerification = nil
++            container.dismiss(animated: true)
++        }
++    }
++
++    // MARK: - 登录成功（3.1 `complete` 同款：先落盘，后恢复 API 会话）
++
++    private func complete(platform: MusicPlatform, credentials: [String: String]) async {
++        setStatus(String(localized: "正在保存登录状态…"))
++        do {
++            try await ExtraPlatformAuthStore.shared.saveAndActivate(platform: platform,
++                                                                    credentials: credentials)
++            // store 只落盘不恢复 API 会话（B2 INTERFACE §2.4），这里按平台恢复；
++            // 恢复失败不抛错（会话可在切回时由 `KmusicPlatformSession` 再恢复）。
++            switch platform {
++            case .qishui:
++                ExtraPlatformRouter.shared.qishuiAPI = QishuiMusicAPI.shared
++                _ = QishuiMusicAPI.shared.restoreActiveSession()
++                Task { [weak self, credentials] in await self?.refreshQishuiProfile(credentials: credentials) }
++            case .kugou:
++                KugouMusicAuth.shared.restore(credentials)
++                KugouMusicAPI.connectToRouter()
++                Task { [weak self, credentials] in await self?.refreshKugouProfile(credentials: credentials) }
++            case .netease:
++                break
++            }
++            ToastCenter.shared.show("✓ \(platform.displayName)\(String(localized: "登录成功"))")
++            dismiss(animated: true)
++        } catch {
++            fail(error.localizedDescription)
++        }
++    }
++
++    /// 资料/VIP 刷新时机按 INTERFACE §4.5 仍待定；这里登录成功后尽力刷一次，
++    /// 失败忽略（登录态本身已落盘），刷新成功写回 store 的当前账号记录。
++    private func refreshQishuiProfile(credentials: [String: String]) async {
++        guard let profile = try? await QishuiMusicAPI.shared.refreshedProfile(credentials: credentials) else { return }
++        let badge = (try? await QishuiMusicAPI.shared.vipBadge(credentials: credentials)) ?? ""
++        ExtraPlatformAuthStore.shared.updateActiveProfile(nickname: profile.nickname,
++                                                          avatarURL: profile.avatarURL,
++                                                          vipBadge: badge)
++    }
++
++    private func refreshKugouProfile(credentials: [String: String]) async {
++        let profile = await KugouMusicAPI.shared.refreshedProfile(credentials: credentials)
++        let badge = (try? await KugouMusicAPI.shared.vipBadge(credentials: credentials)) ?? ""
++        ExtraPlatformAuthStore.shared.updateActiveProfile(nickname: profile.nickname,
++                                                          avatarURL: profile.avatarURL,
++                                                          vipBadge: badge)
++    }
++}
++
++/// 汽水安全验证容器（3.1 `QishuiSecurityVerificationSheet` 的 UIKit 版）：
++/// 直接托管 `QishuiMusicAPI.verificationWebView`，不另建 WKWebView。
++private final class KmusicVerificationViewController: UIViewController {
++    private let webView: WKWebView
++    private let onCancel: () -> Void
++
++    init(webView: WKWebView, onCancel: @escaping () -> Void) {
++        self.webView = webView
++        self.onCancel = onCancel
++        super.init(nibName: nil, bundle: nil)
++        navigationItem.title = String(localized: "完成汽水音乐安全验证")
++        modalPresentationStyle = .pageSheet
++    }
++
++    @available(*, unavailable)
++    required init?(coder: NSCoder) { fatalError() }
++
++    override func viewDidLoad() {
++        super.viewDidLoad()
++        view.backgroundColor = .systemBackground
++        navigationItem.leftBarButtonItem = UIBarButtonItem(
++            systemItem: .cancel,
++            primaryAction: UIAction { [weak self] _ in
++                self?.onCancel()
++                self?.dismiss(animated: true)
++            })
++        webView.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(webView)
++        NSLayoutConstraint.activate([
++            webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
++            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
++            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
++            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
++        ])
++    }
++}
++
++/// 对外入口：账号切换 sheet 的"登录新账号"行推这两个 VC。
++@MainActor
++final class KmusicKugouLoginViewController: KmusicQRLoginViewController {
++    init() { super.init(platform: .kugou) }
++}
++
++@MainActor
++final class KmusicQishuiLoginViewController: KmusicQRLoginViewController {
++    init() { super.init(platform: .qishui) }
++}
++#endif
+diff --git a/Sources/Kumone/Features/Home/KugouHomeViewController+iOS.swift b/Sources/Kumone/Features/Home/KugouHomeViewController+iOS.swift
+new file mode 100644
+index 0000000..7dc1655
+--- /dev/null
++++ b/Sources/Kumone/Features/Home/KugouHomeViewController+iOS.swift
+@@ -0,0 +1,301 @@
++#if os(iOS)
++import Combine
++import UIKit
++
++/// 酷狗主页（UIKit 重写，C6）。
++///
++/// 对标 3.1 `KugouHomeView`（`QishuiDiscoveryViews.swift:399`）：
++/// 每日推荐/私人漫游快捷行 + "近期热播 / 专属好歌 / 新歌速递 / 小众宝藏"
++/// 四个歌曲横架 + 榜单/歌单区；数据来自
++/// `ExtraPlatformRouter.kugouHomeDiscovery()`，900 秒缓存。
++///
++/// C4 未决 D-4（榜单进歌单缺口）的绕法：B2 router 的 `toplistItem(from:)`
++/// 不把榜单登记进 `playlistOrigins`，所以榜单卡片**不要**走
++/// `CoverCardModel.toplist`（它的 `destination` 是 `.playlist(id)`，点进去
++/// 经 router 的 `playlistTracks(id:)` 会抛 `MusicProviderError.missingTrack`）。
++/// 本页榜单区走 C4 直调：模型并行调 `KugouMusicAPI.shared.topLists(limit:)`
++/// 拿 DTO，用 `ExtraPlatformID.identifier(provider: .kugou, kind: "toplist",
++/// value: providerListID)` 复算统一 id 建 `统一 id → 原生榜单 id` 映射；
++/// 点榜单推 `KmusicTrackListViewController`，在里面直调
++/// `KugouMusicAPI.shared.playlistTracks(playlistID:)`（C4 的三路取法，
++/// 取不到返空数组不抛错，列表页显示空态，不会把 `missingTrack` 抛给用户）。
++/// 根治仍需 B2 补登记（或 C4 把 `upstreamRankSongs`  exposed 成协议方法），
++/// 记为 VERIFICATION 未决 D-4（已知问题待 B2 补登记）。
++
++@MainActor
++final class KugouHomeViewModel: ObservableObject {
++    static let shared = KugouHomeViewModel()
++
++    @Published var data = ExtraPlatformRouter.KugouHomeData()
++    @Published var dailyFirstCover: String?
++    @Published var isLoading = false
++    @Published var errorMessage: String?
++    /// 统一榜单 id → 酷狗原生榜单 id（D-4 绕法，见文件头注释）。
++    private(set) var toplistProviderIDs: [Int: String] = [:]
++
++    private var loadedScope: String?
++    private var fetchedAt: Date?
++
++    func load(scope: String?, force: Bool = false) async {
++        if scope != loadedScope {
++            loadedScope = scope
++            data = .init()
++            dailyFirstCover = nil
++            errorMessage = nil
++            toplistProviderIDs = [:]
++            fetchedAt = nil
++        }
++        if !force, let fetchedAt, Date().timeIntervalSince(fetchedAt) < 900,
++           !data.playlists.isEmpty || !data.toplists.isEmpty {
++            return
++        }
++        guard ExtraPlatformAuthStore.shared.activePlatform == .kugou else { return }
++        isLoading = true
++        errorMessage = nil
++        defer { isLoading = false }
++        do {
++            async let discoveryTask = ExtraPlatformRouter.shared.kugouHomeDiscovery()
++            async let dailyTask: String? = (try? await MusicAPI.dailyRecommendSongs())?.first?.album.picUrl
++            async let toplistsTask = try? KugouMusicAPI.shared.topLists(limit: 10)
++            let (fresh, cover, toplists) = try await (discoveryTask, dailyTask, toplistsTask)
++            data = fresh
++            dailyFirstCover = cover
++            // router 的 `toplistItem` 与这里的直调算出同一统一 id（同一
++            // (provider, kind, value) 每次算出同一 ID，见 B2 INTERFACE §1），
++            // 用它把原生榜单 id 挂回 router 返回的榜单上。
++            if let toplists {
++                var map: [Int: String] = [:]
++                for dto in toplists {
++                    let unified = ExtraPlatformID.identifier(provider: .kugou, kind: "toplist",
++                                                             value: dto.providerListID)
++                    if map[unified] == nil { map[unified] = dto.providerListID }
++                }
++                toplistProviderIDs = map
++            }
++            fetchedAt = Date()
++        } catch {
++            if !(error is CancellationError) { errorMessage = error.localizedDescription }
++        }
++    }
++
++    /// 榜单详情取歌：C4 `playlistTracks` 直调（D-4 绕法）。
++    /// 榜单 id 不在歌单三路取法里时 C4 返空数组，列表页显示空态。
++    func toplistTracks(providerListID: String) async throws -> [Track] {
++        let dtos = try await KugouMusicAPI.shared.playlistTracks(playlistID: providerListID)
++        return ExtraPlatformRouter.shared.tracks(from: dtos)
++    }
++}
++
++@MainActor
++final class KugouHomeViewController: UIViewController {
++    private let model = KugouHomeViewModel.shared
++    private var bag = CancellableBag()
++    private var loadTask: Task<Void, Never>?
++
++    private let scrollView = UIScrollView()
++    private let stack = UIStackView()
++    private let spinner = UIActivityIndicatorView(style: .large)
++    private let stateLabel = UILabel()
++
++    override func viewDidLoad() {
++        super.viewDidLoad()
++        navigationItem.title = ""
++        navigationItem.largeTitleDisplayMode = .never
++        view.backgroundColor = .systemBackground
++
++        scrollView.translatesAutoresizingMaskIntoConstraints = false
++        scrollView.refreshControl = {
++            let refresh = UIRefreshControl()
++            refresh.addAction(UIAction { [weak self] _ in self?.refresh() }, for: .valueChanged)
++            return refresh
++        }()
++        view.addSubview(scrollView)
++        stack.axis = .vertical
++        stack.spacing = Theme.Layout.sectionSpacing
++        stack.translatesAutoresizingMaskIntoConstraints = false
++        scrollView.addSubview(stack)
++        spinner.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(spinner)
++        stateLabel.textAlignment = .center
++        stateLabel.textColor = .secondaryLabel
++        stateLabel.numberOfLines = 0
++        stateLabel.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(stateLabel)
++        NSLayoutConstraint.activate([
++            scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
++            scrollView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
++            scrollView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
++            scrollView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
++            stack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor,
++                                       constant: Theme.Layout.pageTopPadding + 8),
++            stack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor,
++                                           constant: Theme.Layout.contentInset),
++            stack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor,
++                                            constant: -Theme.Layout.contentInset),
++            stack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor,
++                                          constant: -(Theme.Layout.sectionSpacing + IOSPageMetrics.playerClearance)),
++            stack.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor,
++                                         constant: -2 * Theme.Layout.contentInset),
++            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
++            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
++            stateLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
++            stateLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: 24),
++            stateLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 32),
++            stateLabel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -32),
++        ])
++
++        coalescedChanges(of: model) { [weak self] in self?.render() }.store(in: &bag)
++        render()
++        reload()
++    }
++
++    deinit { loadTask?.cancel() }
++
++    private func scope() -> String? { ExtraPlatformAuthStore.shared.activeAccountID }
++
++    private func reload() {
++        loadTask?.cancel()
++        loadTask = Task { [weak self] in await self?.model.load(scope: self?.scope()) }
++    }
++
++    private func refresh() {
++        loadTask?.cancel()
++        loadTask = Task { [weak self] in
++            await self?.model.load(scope: self?.scope(), force: true)
++            self?.scrollView.refreshControl?.endRefreshing()
++        }
++    }
++
++    private func render() {
++        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
++        let loading = model.isLoading && model.data.playlists.isEmpty && model.data.toplists.isEmpty
++        spinner.isHidden = !loading
++        if loading { spinner.startAnimating() } else { spinner.stopAnimating() }
++        if let error = model.errorMessage, model.data.playlists.isEmpty && model.data.toplists.isEmpty {
++            stateLabel.isHidden = false
++            stateLabel.text = error
++        } else {
++            stateLabel.isHidden = true
++        }
++
++        stack.addArrangedSubview(shortcutsRow())
++        if !model.data.trending.isEmpty {
++            stack.addArrangedSubview(KmusicSongShelfView(title: String(localized: "近期热播"),
++                                                         tracks: model.data.trending))
++        }
++        if !model.data.forYou.isEmpty {
++            stack.addArrangedSubview(KmusicSongShelfView(title: String(localized: "专属好歌"),
++                                                         tracks: model.data.forYou))
++        }
++        if !model.data.newSongs.isEmpty {
++            stack.addArrangedSubview(KmusicSongShelfView(title: String(localized: "新歌速递"),
++                                                         tracks: model.data.newSongs))
++        }
++        if !model.data.hiddenGems.isEmpty {
++            stack.addArrangedSubview(KmusicSongShelfView(title: String(localized: "小众宝藏"),
++                                                         tracks: model.data.hiddenGems))
++        }
++        if !model.data.toplists.isEmpty {
++            // D-4 绕法：榜单卡片不用 `CoverCardModel.toplist`（destination 会
++            // 抛 missingTrack），点榜单推列表页走 C4 直调（见文件头注释）。
++            let cards = model.data.toplists.map { item in
++                let card = KmusicCoverCardView(
++                    coverURL: item.coverImgUrl.flatMap(URL.init(string:)),
++                    title: item.name, subtitle: item.updateFrequency)
++                card.onTap = { [weak self] in self?.openToplist(item) }
++                return card
++            }
++            stack.addArrangedSubview(KmusicCoverShelfView(title: String(localized: "排行榜"), cards: cards))
++        }
++        if !model.data.playlists.isEmpty {
++            let cards = model.data.playlists.map { playlist in
++                let card = KmusicCoverCardView(
++                    coverURL: playlist.coverURL.flatMap(URL.init(string:)),
++                    title: playlist.name, subtitle: playlist.copywriter)
++                card.onTap = { AppRouter.shared.open(.playlist(playlist.id)) }
++                return card
++            }
++            stack.addArrangedSubview(KmusicCoverShelfView(title: String(localized: "推荐歌单"), cards: cards))
++        }
++    }
++
++    private func openToplist(_ item: ToplistItem) {
++        guard let providerID = model.toplistProviderIDs[item.id] else {
++            ToastCenter.shared.show(String(localized: "榜单暂时打不开，请下拉刷新"))
++            return
++        }
++        let list = KmusicTrackListViewController(title: item.name) { [weak self] in
++            guard let self else { return [] }
++            return try await self.model.toplistTracks(providerListID: providerID)
++        }
++        navigationController?.pushViewController(list, animated: true)
++    }
++
++    /// 每日推荐 / 私人漫游快捷行（3.1 `ExtraFeatureShortcutsRow` 的 UIKit 版）。
++    /// 行为与 3.1 相同：每日推荐走网易云每日推荐页，私人漫游走 `startFM()`。
++    private func shortcutsRow() -> UIView {
++        let row = UIStackView()
++        row.axis = .horizontal
++        row.spacing = 12
++        row.distribution = .fillEqually
++        row.translatesAutoresizingMaskIntoConstraints = false
++
++        let daily = makeShortcut(title: String(localized: "每日推荐"), systemImage: "calendar",
++                                 coverURL: model.dailyFirstCover.flatMap(URL.init(string:))) {
++            CardActions.open(.daily)
++        }
++        let fm = makeShortcut(title: String(localized: "私人漫游"), systemImage: "wave.3.right.circle",
++                              coverURL: nil) {
++            PlayerService.shared.startFM()
++        }
++        row.addArrangedSubview(daily)
++        row.addArrangedSubview(fm)
++        return row
++    }
++
++    private func makeShortcut(title: String, systemImage: String, coverURL: URL?,
++                              action: @escaping () -> Void) -> UIView {
++        let button = UIControl()
++        button.translatesAutoresizingMaskIntoConstraints = false
++        button.backgroundColor = .secondarySystemBackground
++        button.layer.cornerRadius = Theme.Radius.large
++        button.layer.cornerCurve = .continuous
++        button.isAccessibilityElement = true
++        button.accessibilityLabel = title
++        button.accessibilityTraits = .button
++
++        let artwork = ArtworkImageView()
++        artwork.shape = .rounded(Theme.Radius.small)
++        artwork.translatesAutoresizingMaskIntoConstraints = false
++        artwork.isUserInteractionEnabled = false
++        artwork.setURL(coverURL)
++        button.addSubview(artwork)
++        let icon = UIImageView(image: UIImage(systemName: systemImage,
++                                              withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold)))
++        icon.tintColor = NativeTheme.accent
++        icon.contentMode = .center
++        icon.translatesAutoresizingMaskIntoConstraints = false
++        button.addSubview(icon)
++        let label = UILabel()
++        label.text = title
++        label.font = .systemFont(ofSize: 15, weight: .semibold)
++        label.textColor = .label
++        label.translatesAutoresizingMaskIntoConstraints = false
++        button.addSubview(label)
++        NSLayoutConstraint.activate([
++            button.heightAnchor.constraint(equalToConstant: 64),
++            artwork.leadingAnchor.constraint(equalTo: button.leadingAnchor, constant: 12),
++            artwork.centerYAnchor.constraint(equalTo: button.centerYAnchor),
++            artwork.widthAnchor.constraint(equalToConstant: 40),
++            artwork.heightAnchor.constraint(equalToConstant: 40),
++            icon.leadingAnchor.constraint(equalTo: artwork.trailingAnchor, constant: 10),
++            icon.centerYAnchor.constraint(equalTo: button.centerYAnchor),
++            label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
++            label.centerYAnchor.constraint(equalTo: button.centerYAnchor),
++            label.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -12),
++        ])
++        button.addAction(UIAction { _ in action() }, for: .touchUpInside)
++        return button
++    }
++}
++#endif
+diff --git a/Sources/Kumone/Features/Home/QishuiHomeViewController+iOS.swift b/Sources/Kumone/Features/Home/QishuiHomeViewController+iOS.swift
+new file mode 100644
+index 0000000..def6170
+--- /dev/null
++++ b/Sources/Kumone/Features/Home/QishuiHomeViewController+iOS.swift
+@@ -0,0 +1,416 @@
++#if os(iOS)
++import Combine
++import UIKit
++
++/// 汽水主页（UIKit 重写，C6）。
++///
++/// 对标 3.1 `QishuiHomeView`（`QishuiDiscoveryViews.swift:192`），结构相同，
++/// 表现层全部 UIKit（0.4.0 全仓无 SwiftUI 导入，不能复用任何 View 代码）：
++///   * 顶部"听歌模式"区：3 列固定等宽圆角方格。3.1 是
++///     `GridItem(.adaptive(minimum: 84, maximum: 120))`，这里按用户定稿换成
++///     3 个等宽列（`UIStackView` 横向三等分 + 方形 tile，`height == width`）。
++///   * 其下电台区 + 发现歌单区，数据经 `ExtraPlatformRouter` 拉取，900 秒缓存。
++///   * 排行榜区暂缺：B2 router 没有汽水榜单入口，C3 也未移植 `charts`
++///    （见 C3 VERIFICATION §4-10）；有入口后再加一区，见 VERIFICATION 未决 Q-1。
++///     不要拿发现歌单冒充排行榜。
++///
++/// C3 未决 #5：电台详情依赖先调过 `discoveryRadios()`（电台 flow/trigger
++/// 登记在 `QishuiMusicAPI.radioReferences` 里）。本页电台卡片一律来自
++/// `ExtraPlatformRouter.qishuiDiscoveryRadios()` 的返回（它内部调
++/// `QishuiMusicAPI.discoveryRadios()` 完成登记），点卡片走现成的
++/// `Destination.playlist(id)`（router 注册表里有登记，`playlistTracks` 通）。
++/// 不要拿裸电台 id 直接调 `playlistTracks`。
++///
++/// 点 tile 调 C5 的 `PlayerService.startQishuiScene(_:initialTracks:)`（连续
++/// 电台，播完自动续页），不要用旧 `playScene` 的固定队列播法
++/// （`PlayerService.play(tracks:source:context:)` 只播第一页 feed 就停）。
++
++@MainActor
++final class QishuiHomeViewModel: ObservableObject {
++    static let shared = QishuiHomeViewModel()
++
++    @Published var scenes: [QishuiListeningScene] = QishuiListeningScene.preferences
++    @Published var scenesError: String?
++    @Published var radios: [PlaylistSummary] = []
++    @Published var discoveryPlaylists: [PlaylistSummary] = []
++    @Published var isLoading = false
++    @Published var errorMessage: String?
++    @Published var activeSceneMode: String? = QishuiListeningScene.defaultRecommendation.mode
++    @Published var pendingSceneMode: String?
++
++    private var loadedScope: String?
++    private var fetchedAt: Date?
++
++    /// 15 个模式不用硬编码：3 个内置偏好（默认推荐/熟悉/新鲜）+ 服务端下发
++    /// 的场景自动拼接按 id 去重——拼接在 C3 的 `listeningScenes()` 里做，
++    /// 这里只消费结果；服务端失败时留内置 3 个可用。
++    func load(scope: String?, force: Bool = false) async {
++        if scope != loadedScope {
++            loadedScope = scope
++            scenes = QishuiListeningScene.preferences
++            radios = []
++            discoveryPlaylists = []
++            scenesError = nil
++            errorMessage = nil
++            fetchedAt = nil
++        }
++        if !force, let fetchedAt, Date().timeIntervalSince(fetchedAt) < 900,
++           !radios.isEmpty || !discoveryPlaylists.isEmpty {
++            return
++        }
++        guard ExtraPlatformAuthStore.shared.activePlatform == .qishui else { return }
++        isLoading = true
++        errorMessage = nil
++        defer { isLoading = false }
++        async let scenesTask: Void = loadScenes()
++        async let radiosTask: Void = loadRadios()
++        async let playlistsTask: Void = loadDiscoveryPlaylists()
++        _ = await (scenesTask, radiosTask, playlistsTask)
++        fetchedAt = Date()
++    }
++
++    func loadScenes() async {
++        guard ExtraPlatformAuthStore.shared.activePlatform == .qishui else { return }
++        do {
++            let list = try await ExtraPlatformRouter.shared.qishuiListeningScenes()
++            if !list.isEmpty { scenes = list }
++        } catch {
++            if !(error is CancellationError) { scenesError = error.localizedDescription }
++        }
++    }
++
++    func loadRadios() async {
++        guard ExtraPlatformAuthStore.shared.activePlatform == .qishui else { return }
++        do {
++            radios = try await ExtraPlatformRouter.shared.qishuiDiscoveryRadios()
++        } catch {
++            if !(error is CancellationError) { errorMessage = error.localizedDescription }
++        }
++    }
++
++    func loadDiscoveryPlaylists() async {
++        guard ExtraPlatformAuthStore.shared.activePlatform == .qishui else { return }
++        do {
++            let page = try await ExtraPlatformRouter.shared.qishuiDiscoveryPlaylists(excluding: [])
++            discoveryPlaylists = page.playlists
++        } catch {
++            if !(error is CancellationError) { errorMessage = error.localizedDescription }
++        }
++    }
++
++    /// 点 tile 的唯一入口：先取第一页 feed，再交给 C5 的连续电台。
++    /// C5 未落地时 `startQishuiScene` 还不存在，见 VERIFICATION 复验项 R-1。
++    func playScene(_ scene: QishuiListeningScene) {
++        guard pendingSceneMode == nil else { return }
++        pendingSceneMode = scene.mode
++        Task {
++            defer { if pendingSceneMode == scene.mode { pendingSceneMode = nil } }
++            do {
++                let songs = try await ExtraPlatformRouter.shared.qishuiSceneTracks(scene)
++                guard !songs.isEmpty else { return }
++                activeSceneMode = scene.mode
++                PlayerService.shared.startQishuiScene(scene, initialTracks: songs)
++            } catch {
++                if !(error is CancellationError) { scenesError = error.localizedDescription }
++            }
++        }
++    }
++}
++
++/// 听歌模式 tile：方形圆角，图标在上、标题在下；选中填 `NativeTheme.accent`
++/// + 白字，未选中 `secondarySystemBackground` 底 + accent 图标 + 主色文字；
++/// 进行中显示小菊花。图标按模式各不同（见 `modeSymbol(for:)`），用户已定稿
++/// 不要统一成 ♪；`default` 才是 `music.note`。
++private final class QishuiModeTileView: UIControl {
++    private let iconView = UIImageView()
++    private let titleLabel = UILabel()
++    private let spinner = UIActivityIndicatorView(style: .medium)
++
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        translatesAutoresizingMaskIntoConstraints = false
++        layer.cornerRadius = Theme.Radius.standard
++        layer.cornerCurve = .continuous
++        isAccessibilityElement = true
++        accessibilityTraits = .button
++
++        iconView.contentMode = .center
++        iconView.translatesAutoresizingMaskIntoConstraints = false
++        iconView.isUserInteractionEnabled = false
++        addSubview(iconView)
++        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
++        titleLabel.textAlignment = .center
++        titleLabel.numberOfLines = 2
++        titleLabel.translatesAutoresizingMaskIntoConstraints = false
++        addSubview(titleLabel)
++        spinner.translatesAutoresizingMaskIntoConstraints = false
++        spinner.hidesWhenStopped = true
++        spinner.isUserInteractionEnabled = false
++        addSubview(spinner)
++        NSLayoutConstraint.activate([
++            heightAnchor.constraint(equalTo: widthAnchor),
++            iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
++            iconView.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -14),
++            iconView.widthAnchor.constraint(equalToConstant: 28),
++            iconView.heightAnchor.constraint(equalToConstant: 28),
++            spinner.centerXAnchor.constraint(equalTo: iconView.centerXAnchor),
++            spinner.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
++            titleLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 8),
++            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
++            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
++        ])
++        addTarget(self, action: #selector(didTap), for: .touchUpInside)
++    }
++
++    @available(*, unavailable)
++    required init?(coder: NSCoder) { fatalError() }
++
++    var onTap: (() -> Void)?
++
++    @objc private func didTap() { onTap?() }
++
++    func configure(title: String, systemImage: String, isSelected: Bool, isPending: Bool) {
++        accessibilityLabel = title
++        titleLabel.text = title
++        iconView.image = UIImage(systemName: systemImage,
++                                 withConfiguration: UIImage.SymbolConfiguration(pointSize: 22, weight: .semibold))
++        if isSelected {
++            backgroundColor = NativeTheme.accent
++            iconView.tintColor = .white
++            titleLabel.textColor = .white
++            spinner.color = .white
++        } else {
++            backgroundColor = .secondarySystemBackground
++            iconView.tintColor = NativeTheme.accent
++            titleLabel.textColor = .label
++            spinner.color = NativeTheme.accent
++        }
++        iconView.isHidden = isPending
++        if isPending { spinner.startAnimating() } else { spinner.stopAnimating() }
++    }
++}
++
++@MainActor
++final class QishuiHomeViewController: UIViewController {
++    private let model = QishuiHomeViewModel.shared
++    private var bag = CancellableBag()
++    private var loadTask: Task<Void, Never>?
++
++    private let scrollView = UIScrollView()
++    private let stack = UIStackView()
++    private let spinner = UIActivityIndicatorView(style: .large)
++    private let stateLabel = UILabel()
++
++    override func viewDidLoad() {
++        super.viewDidLoad()
++        // 容器（KmusicHomeContainerViewController）才是导航栈根，导航栏标题
++        // 由它定；这里只保底设空，与 A10 去掉"推荐"一致。
++        navigationItem.title = ""
++        navigationItem.largeTitleDisplayMode = .never
++        view.backgroundColor = .systemBackground
++
++        scrollView.translatesAutoresizingMaskIntoConstraints = false
++        scrollView.refreshControl = {
++            let refresh = UIRefreshControl()
++            refresh.addAction(UIAction { [weak self] _ in self?.refresh() }, for: .valueChanged)
++            return refresh
++        }()
++        view.addSubview(scrollView)
++        stack.axis = .vertical
++        stack.spacing = Theme.Layout.sectionSpacing
++        stack.translatesAutoresizingMaskIntoConstraints = false
++        scrollView.addSubview(stack)
++        spinner.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(spinner)
++        stateLabel.textAlignment = .center
++        stateLabel.textColor = .secondaryLabel
++        stateLabel.numberOfLines = 0
++        stateLabel.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(stateLabel)
++        NSLayoutConstraint.activate([
++            scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
++            scrollView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
++            scrollView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
++            scrollView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
++            stack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor,
++                                       constant: Theme.Layout.pageTopPadding + 8),
++            stack.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor,
++                                           constant: Theme.Layout.contentInset),
++            stack.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor,
++                                            constant: -Theme.Layout.contentInset),
++            stack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor,
++                                          constant: -(Theme.Layout.sectionSpacing + IOSPageMetrics.playerClearance)),
++            stack.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor,
++                                         constant: -2 * Theme.Layout.contentInset),
++            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
++            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
++            stateLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
++            stateLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: 24),
++            stateLabel.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 32),
++            stateLabel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -32),
++        ])
++
++        coalescedChanges(of: model) { [weak self] in self?.render() }.store(in: &bag)
++        render()
++        reload()
++    }
++
++    deinit { loadTask?.cancel() }
++
++    private func scope() -> String? { ExtraPlatformAuthStore.shared.activeAccountID }
++
++    private func reload() {
++        loadTask?.cancel()
++        loadTask = Task { [weak self] in await self?.model.load(scope: self?.scope()) }
++    }
++
++    private func refresh() {
++        loadTask?.cancel()
++        loadTask = Task { [weak self] in
++            await self?.model.load(scope: self?.scope(), force: true)
++            self?.scrollView.refreshControl?.endRefreshing()
++        }
++    }
++
++    private func render() {
++        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
++        let loading = model.isLoading && model.radios.isEmpty && model.discoveryPlaylists.isEmpty
++        spinner.isHidden = !loading
++        if loading { spinner.startAnimating() } else { spinner.stopAnimating() }
++        if let error = model.errorMessage, model.radios.isEmpty && model.discoveryPlaylists.isEmpty {
++            stateLabel.isHidden = false
++            stateLabel.text = error
++        } else {
++            stateLabel.isHidden = true
++        }
++
++        stack.addArrangedSubview(modesSection())
++        if !model.radios.isEmpty {
++            let cards = model.radios.map { radio in
++                let card = KmusicCoverCardView(
++                    coverURL: radio.coverURL.flatMap(URL.init(string:)),
++                    title: radio.name, subtitle: radio.creator?.nickname)
++                card.onTap = { AppRouter.shared.open(.playlist(radio.id)) }
++                return card
++            }
++            stack.addArrangedSubview(KmusicCoverShelfView(title: String(localized: "精选电台"), cards: cards))
++        }
++        if !model.discoveryPlaylists.isEmpty {
++            let cards = model.discoveryPlaylists.map { playlist in
++                let card = KmusicCoverCardView(
++                    coverURL: playlist.coverURL.flatMap(URL.init(string:)),
++                    title: playlist.name, subtitle: playlist.copywriter)
++                card.onTap = { AppRouter.shared.open(.playlist(playlist.id)) }
++                return card
++            }
++            stack.addArrangedSubview(KmusicCoverShelfView(title: String(localized: "发现歌单"), cards: cards))
++        }
++    }
++
++    /// 3 列固定等宽方格：每行一个横向 `UIStackView`（三等分），行数 = 模式数 / 3
++    /// 向上取整；最后一行不足 3 个时补占位空视图保持等宽。
++    private func modesSection() -> UIView {
++        let section = UIView()
++        section.translatesAutoresizingMaskIntoConstraints = false
++        let header = kmusicSectionLabel(String(localized: "听歌模式"))
++        header.translatesAutoresizingMaskIntoConstraints = false
++        section.addSubview(header)
++        let grid = UIStackView()
++        grid.axis = .vertical
++        grid.spacing = 10
++        grid.translatesAutoresizingMaskIntoConstraints = false
++        section.addSubview(grid)
++        var rows: [UIStackView] = []
++        for start in stride(from: 0, to: model.scenes.count, by: 3) {
++            let row = UIStackView()
++            row.axis = .horizontal
++            row.spacing = 10
++            row.distribution = .fillEqually
++            for index in start..<min(start + 3, model.scenes.count) {
++                let scene = model.scenes[index]
++                let tile = QishuiModeTileView()
++                tile.configure(title: scene.title,
++                               systemImage: Self.modeSymbol(for: scene.mode),
++                               isSelected: model.activeSceneMode == scene.mode,
++                               isPending: model.pendingSceneMode == scene.mode)
++                tile.onTap = { [weak self] in self?.model.playScene(scene) }
++                row.addArrangedSubview(tile)
++            }
++            while row.arrangedSubviews.count < 3 {
++                let spacer = UIView()
++                spacer.translatesAutoresizingMaskIntoConstraints = false
++                row.addArrangedSubview(spacer)
++            }
++            rows.append(row)
++            grid.addArrangedSubview(row)
++        }
++        let gridBottom = grid.bottomAnchor.constraint(equalTo: section.bottomAnchor)
++        NSLayoutConstraint.activate([
++            header.topAnchor.constraint(equalTo: section.topAnchor),
++            header.leadingAnchor.constraint(equalTo: section.leadingAnchor),
++            header.trailingAnchor.constraint(equalTo: section.trailingAnchor),
++            grid.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 12),
++            grid.leadingAnchor.constraint(equalTo: section.leadingAnchor),
++            grid.trailingAnchor.constraint(equalTo: section.trailingAnchor),
++            gridBottom,
++        ])
++        if let error = model.scenesError, model.scenes.count <= QishuiListeningScene.preferences.count {
++            let errorRow = UIStackView()
++            errorRow.axis = .horizontal
++            errorRow.spacing = 10
++            errorRow.translatesAutoresizingMaskIntoConstraints = false
++            let label = UILabel()
++            label.text = error
++            label.font = .systemFont(ofSize: 13, weight: .regular)
++            label.textColor = .secondaryLabel
++            label.numberOfLines = 1
++            errorRow.addArrangedSubview(label)
++            let retry = UIButton(type: .system)
++            retry.setTitle(String(localized: "重试"), for: .normal)
++            retry.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
++            retry.addAction(UIAction { [weak self] _ in
++                Task { [weak self] in await self?.model.loadScenes() }
++            }, for: .touchUpInside)
++            errorRow.addArrangedSubview(retry)
++            section.addSubview(errorRow)
++            NSLayoutConstraint.activate([
++                errorRow.topAnchor.constraint(equalTo: grid.bottomAnchor, constant: 8),
++                errorRow.leadingAnchor.constraint(equalTo: section.leadingAnchor),
++                errorRow.trailingAnchor.constraint(equalTo: section.trailingAnchor),
++            ])
++            gridBottom.isActive = false
++            errorRow.bottomAnchor.constraint(equalTo: section.bottomAnchor).isActive = true
++        }
++        return section
++    }
++
++    /// 3.1 `QishuiDiscoveryViews.modeSymbol(for:)` 原样移植（UIKit 版）：
++    /// 按模式给不同图标（DJ 波形、抖音漫游火焰、快乐时光太阳、图书馆书、
++    /// 粤语四分音符等），`default` 才是 `music.note`。用户已定稿按模式各不同。
++    private static func modeSymbol(for mode: String) -> String {
++        switch mode {
++        case "default": return "sparkles"
++        case "familiar": return "heart.fill"
++        case "fresh": return "leaf.fill"
++        case "bedtime", "sleep": return "moon.stars.fill"
++        case "focus", "library": return "book.fill"
++        case "sport": return "figure.run"
++        case "car_mode", "commute": return "car.fill"
++        case "emo", "breakup": return "cloud.rain.fill"
++        case "dj", "electronic": return "waveform.path.ecg"
++        case "rock": return "guitars.fill"
++        case "rap": return "mic.fill"
++        case "folk", "chinese_style", "cantonese": return "music.quarternote.3"
++        case "chill", "calm", "heal", "lying_flat": return "wind"
++        case "happy", "lucky", "ktv": return "sun.max.fill"
++        case "night_time": return "moon.fill"
++        case "rain": return "cloud.drizzle.fill"
++        case "travel", "beach": return "airplane"
++        case "game": return "gamecontroller.fill"
++        case "non_vocal": return "pianokeys"
++        case "douyin_roam": return "flame.fill"
++        default: return "music.note"
++        }
++    }
++}
++#endif
+diff --git a/Sources/Kumone/Features/IOSPhoneShellController+iOS.swift b/Sources/Kumone/Features/IOSPhoneShellController+iOS.swift
+index 8b05b4c..6707175 100644
+--- a/Sources/Kumone/Features/IOSPhoneShellController+iOS.swift
++++ b/Sources/Kumone/Features/IOSPhoneShellController+iOS.swift
+@@ -188,7 +188,9 @@ final class IOSPhoneShellController: UIViewController, UITabBarControllerDelegat
+ 
+     private static func rootController(for tab: IOSTab) -> UIViewController {
+         switch tab {
+-        case .home: return HomeViewController()
++        // Kmusic：home 栈根是平台容器，按 activePlatform 内嵌汽水/酷狗/
++        // 网易云主页（网易云沿用现有的 HomeViewController，一个字不动）。
++        case .home: return KmusicHomeContainerViewController()
+         case .explore: return ExploreViewController()
+         case .fm: return FMViewController()
+         case .search: return SearchViewController(query: "")
+@@ -372,7 +374,9 @@ final class IOSPhoneShellController: UIViewController, UITabBarControllerDelegat
+             self?.select(.home)
+             self?.stacks[.home]?.pushDestination(.search(""))
+         }
+-        pill.onSwitchAccount = { [weak self] in self?.select(.library) }
++        // Kmusic：切换账号弹账号切换 sheet（已保存账号列表 + 切换 +
++        // 退出登录 + 登录入口），不再只切到"我的"（A10 的临时落点）。
++        pill.onSwitchAccount = { [weak self] in self?.presentAccountSwitchSheet() }
+         pill.onSettings = { AppRouter.shared.presentSettings() }
+         view.addSubview(pill)
+         NSLayoutConstraint.activate([
+@@ -382,6 +386,14 @@ final class IOSPhoneShellController: UIViewController, UITabBarControllerDelegat
+         topNavPill = pill
+     }
+ 
++    /// Kmusic：顶栏胶囊的"切换账号"弹账号切换 sheet（C6 落地 A10 的待办，
++    /// 见 A10 VERIFICATION §7-2）。sheet 是包了导航栏的模态页，登录页
++    /// 在它里面 push；切换成功后 sheet 自己关掉，主页由容器换子 VC。
++    private func presentAccountSwitchSheet() {
++        let sheet = UINavigationController(rootViewController: KmusicAccountSwitchViewController())
++        present(sheet, animated: true)
++    }
++
+     /// 胶囊只在主页/我的显示（对标 Antunes 的 `activeTab == .home || activeTab == .library`）。
+     private func updateKmusicChromeVisibility() {
+         let tab = selectedTab

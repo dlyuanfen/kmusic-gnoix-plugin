@@ -1,0 +1,998 @@
+diff --git a/Sources/Kumone/Core/API/Providers/MusicPlatform.swift b/Sources/Kumone/Core/API/Providers/MusicPlatform.swift
+new file mode 100644
+index 0000000..458596f
+--- /dev/null
++++ b/Sources/Kumone/Core/API/Providers/MusicPlatform.swift
+@@ -0,0 +1,97 @@
++import CryptoKit
++import Foundation
++
++/// Kmusic 支持的音乐平台（B2 多平台路由最小层）。
++///
++/// 对照 Antunes 3.1 的同名文件改写：3.1 有五个 case，Kmusic 只留三个——
++/// 用户 2026-12-11 13:09 CST 定稿：酷狗 + 汽水 + 网易云都保留可用；
++/// 其余两个平台不要。不要往这里加回被砍掉的 case。
++enum MusicPlatform: String, Codable, CaseIterable, Identifiable, Sendable {
++    case netease
++    case kugou
++    case qishui
++
++    var id: String { rawValue }
++
++    var displayName: String {
++        switch self {
++        case .netease: return "网易云音乐"
++        case .kugou: return "酷狗音乐"
++        case .qishui: return "汽水音乐"
++        }
++    }
++
++    var shortBadge: String {
++        switch self {
++        case .netease: return "网易云"
++        case .kugou: return "酷狗"
++        case .qishui: return "汽水"
++        }
++    }
++
++    /// 账号槽位与离线 scope 的前缀（3.1 同款：ne/kg/qs）。
++    var scopePrefix: String {
++        switch self {
++        case .netease: return "ne"
++        case .kugou: return "kg"
++        case .qishui: return "qs"
++        }
++    }
++
++    /// 是否需要登录才能用该平台。网易云在 Kumone 0.4.0 里有游客态
++    ///（未登录也能看推荐、搜歌），所以是 false；酷狗与汽水没有游客曲库，
++    ///必须登录，是 true。
++    var requiresLogin: Bool {
++        switch self {
++        case .netease: return false
++        case .kugou, .qishui: return true
++        }
++    }
++
++    /// 是否属于“附加平台”（即网易云之外的平台）。
++    /// 附加平台的账号由 `ExtraPlatformAuthStore` 管；
++    /// 网易云账号仍由 0.4.0 现有的 `AccountStore` 管。
++    var isExtraPlatform: Bool {
++        switch self {
++        case .kugou, .qishui: return true
++        case .netease: return false
++        }
++    }
++}
++
++/// 多账号槽位策略（3.1 同款上限）。
++///
++/// 注意与 3.1 的区别：3.1 是五大平台共享 5 个槽位；Kmusic 只有酷狗/汽水
++/// 两个附加平台进这个池，网易云是 `AccountStore` 的单账号，不占槽位。
++enum AccountSlotPolicy {
++    static let maxAccounts = 5
++    static let limitReachedMessage = "最多保存五个账号，请先移除一个"
++}
++
++enum MusicProviderError: LocalizedError {
++    case unsupported
++    case missingTrack
++    case storage(OSStatus)
++
++    var errorDescription: String? {
++        switch self {
++        case .unsupported: return "当前音乐平台暂不支持此功能"
++        case .missingTrack: return "歌曲来源信息已失效，请重新加载歌单或搜索"
++        case .storage(let code): return "账号凭证保存失败（\(code)）"
++        }
++    }
++}
++
++/// 跨平台稳定 ID 生成（3.1 `PlatformMusicAPI.identifier` 同款算法）。
++///
++/// 汽水/酷狗的原生曲目 ID 是字符串（汽水 trackID、酷狗 hash），与网易云的
++/// Int 曲目 ID 不在同一空间；转成统一 `Track.id` 时用 SHA-256 前 6 字节
++/// 加 10_000_000_000，保证严格大于 0 且不与网易云 ID 撞车。
++/// 同一 (platform, kind, value) 每次算出同一 ID，重启后仍可反查。
++enum ExtraPlatformID {
++    nonisolated static func identifier(provider: MusicPlatform, kind: String, value: String) -> Int {
++        let digest = SHA256.hash(data: Data("\(provider.rawValue):\(kind):\(value)".utf8))
++        let raw = digest.prefix(6).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
++        return Int((raw & 0x0FFF_FFFF_FFFF) + 10_000_000_000)
++    }
++}
+diff --git a/Sources/Kumone/Core/Storage/ExtraPlatformAuthStore.swift b/Sources/Kumone/Core/Storage/ExtraPlatformAuthStore.swift
+new file mode 100644
+index 0000000..826fc89
+--- /dev/null
++++ b/Sources/Kumone/Core/Storage/ExtraPlatformAuthStore.swift
+@@ -0,0 +1,435 @@
++import Combine
++import Foundation
++import Security
++
++/// 酷狗音乐 / 汽水音乐的统一多账号存储与激活管理器（B2 多平台路由最小层）。
++///
++/// 对照 Antunes 3.1 的同名文件（560 行）改写为 Kumone 0.4.0 形态。
++/// 与 3.1 的关键区别（0.4.0 里不存在的东西一律不引用）：
++///   * 只有 `.kugou` / `.qishui` 两个附加平台进本 store；网易云账号仍由
++///     0.4.0 现有的 `AccountStore`（单账号）管，本 store 不碰它。
++///   * 3.1 的 `QQMusicAuth`、波点、五大平台共享槽位计数不存在；
++///     槽位上限 `AccountSlotPolicy.maxAccounts` 只算本 store 的记录数。
++///   * 3.1 的 `AccountStore.deactivateForSwitch` /
++///     `activateExtraPlatformProfile` / `Theme.activePlatform` /
++///     `MusicProviderContext` 在 0.4.0 里不存在，本 store 不调用；
++///     切号时只做两件确定的事：`PlayerService.suspendForAccountChange()`
++///     + 发 `activePlatformDidChangeNotification`。
++///   * 本 store 不引用 `QishuiMusicAPI` / `KugouMusicAPI`（C3/C4 组随后移植，
++///     本层落地时还不存在）。登录成功后，C3/C4 的登录 UI 自己拿
++///     `activeCredentials()` 恢复各自的 API 单例；退出登录时同样先清各自
++///     的服务端会话，再调本 store 的 `logout()`（见 INTERFACE.md）。
++///   * 歌单封面/简介本地美化（3.1 后半部分）不在本层做，等 C6 主页组需要时再议。
++@MainActor
++final class ExtraPlatformAuthStore: ObservableObject {
++    static let shared = ExtraPlatformAuthStore()
++
++    /// 当前激活平台变化时发出的通知。C6 主页组订阅它重载 HomeModel。
++    /// `userInfo`：`activePlatformUserInfoKey` → 新平台的 rawValue（String）；
++    /// `activeAccountIDUserInfoKey` → 新激活账号的 id（String，网易云时为空串）。
++    /// 注意：通知在主线程发出。
++    static let activePlatformDidChangeNotification =
++        Notification.Name("com.kmusic.extraplatform.activePlatformDidChange")
++    static let activePlatformUserInfoKey = "platform"
++    static let activeAccountIDUserInfoKey = "accountID"
++
++    struct SavedAccountSummary: Identifiable, Equatable {
++        let id: String              // "<prefix>:<userID>"，如 "kg:12345"
++        let platform: MusicPlatform // .kugou | .qishui
++        let userID: String
++        let nickname: String
++        let vipBadge: String
++        let avatarURL: String
++    }
++
++    private struct SavedRecord: Codable, Equatable {
++        let id: String
++        let platform: MusicPlatform
++        let userID: String
++        var nickname: String
++        var vipBadge: String
++        var avatarURL: String
++        var credentials: [String: String]
++    }
++
++    enum AuthError: LocalizedError {
++        case unsupportedPlatform
++        case missingIdentity
++        case accountLimitReached
++        case accountNotFound
++        case cannotRemoveActive
++        case saveFailed
++
++        var errorDescription: String? {
++            switch self {
++            case .unsupportedPlatform: return "不支持的平台类型"
++            case .missingIdentity: return "未读取到有效的账号标识，请重新登录"
++            case .accountLimitReached: return AccountSlotPolicy.limitReachedMessage
++            case .accountNotFound: return "未找到已保存的账号"
++            case .cannotRemoveActive: return "请先切换或退出当前账号"
++            case .saveFailed: return "账号登录状态保存失败"
++            }
++        }
++    }
++
++    private static let keychainService = "com.kmusic.extraplatforms"
++    private static let savedAccountsAccount = "saved-extra-accounts.v1"
++    private static let activeIDKey = "kmusic.extraplatforms.activeID.v1"
++
++    /// 当前激活平台。默认 `.netease`：沿用现有单账号 `AccountStore` 的
++    /// 网易云会话；只有当用户登录并激活了酷狗/汽水账号时才是那两个值。
++    /// 非可选——“没有附加平台激活”就用 `.netease` 表示，不用 nil。
++    @Published private(set) var activePlatform: MusicPlatform = .netease
++    @Published private(set) var activeAccountID: String = ""
++    @Published private(set) var userID: String = ""
++    @Published private(set) var nickname: String = ""
++    @Published private(set) var vipBadge: String = ""
++    @Published private(set) var avatarURL: String = ""
++    @Published private(set) var savedAccounts: [SavedAccountSummary] = []
++
++    /// 是否有附加平台（酷狗/汽水）账号处于激活态。
++    var isLoggedIn: Bool { activePlatform.isExtraPlatform && !activeAccountID.isEmpty }
++
++    /// 当前激活账号的离线 scope（附加平台激活时为账号 id，否则为 nil）。
++    /// 网易云的 scope 仍由 `AccountStore.offlineScope` 管，不在这里。
++    var activeOfflineScope: String? {
++        guard isLoggedIn else { return nil }
++        return activeAccountID
++    }
++
++    /// 供主页初始化时同步读当前平台（C6 用）。必须在主线程调用
++    ///（本类是 `@MainActor`；与直接读 `activePlatform` 等价）。
++    func currentPlatform() -> MusicPlatform { activePlatform }
++
++    /// 供 `AccountStore` 展示与曲库隔离使用的合成 `UserProfile`
++    ///（稳定正整数 userId，由 `ExtraPlatformID.identifier` 生成）。
++    /// 未激活附加平台时为 nil。
++    var syntheticProfile: UserProfile? {
++        guard activePlatform.isExtraPlatform, !userID.isEmpty else { return nil }
++        let uid = ExtraPlatformID.identifier(provider: activePlatform, kind: "user", value: userID)
++        let vip = (!vipBadge.isEmpty && vipBadge != "非会员" && vipBadge != "普通会员") ? 11 : 0
++        let payload: [String: Any] = [
++            "userId": uid,
++            "nickname": nickname.isEmpty ? "\(activePlatform.displayName)用户" : nickname,
++            "avatarUrl": avatarURL,
++            "signature": records.first(where: { $0.id == activeAccountID })?.credentials["signature"] ?? "",
++            "vipType": vip,
++        ]
++        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
++        return try? JSONDecoder().decode(UserProfile.self, from: data)
++    }
++
++    private var records: [SavedRecord] = []
++    private let defaults = UserDefaults.standard
++
++    private init() {
++        records = Self.loadRecordsFromKeychain()
++        let savedActive = defaults.string(forKey: Self.activeIDKey) ?? ""
++        if !savedActive.isEmpty, let rec = records.first(where: { $0.id == savedActive }) {
++            activeAccountID = rec.id
++            activePlatform = rec.platform
++        } else {
++            activeAccountID = ""
++            activePlatform = .netease
++        }
++        publishState()
++    }
++
++    /// 本 store 已保存的附加平台账号总数（只算酷狗/汽水，不含网易云）。
++    var totalSavedAccountsCount: Int { records.count }
++
++    /// 供 C8 播放来源组（PathPriority）用：返回全部可用于“其他已登录平台”
++    /// 取流的已保存账号。有效性只做本地凭证检查（酷狗要求 token 非空，
++    /// 汽水要求 sessionid 非空）；服务端是否过期由 C3/C4 的 API 校验，
++    /// 本层不调还不存在的 API 类。
++    func savedPlaybackAccounts() -> [SavedPlaybackAccount] {
++        records.compactMap { record in
++            switch record.platform {
++            case .kugou:
++                guard record.credentials["token"]?.isEmpty == false else { return nil }
++            case .qishui:
++                guard record.credentials["sessionid"]?.isEmpty == false else { return nil }
++            case .netease:
++                return nil
++            }
++            return SavedPlaybackAccount(
++                platform: record.platform, id: record.id,
++                isMember: SavedPlaybackAccount.memberBadge(record.vipBadge),
++                credentials: record.credentials)
++        }
++    }
++
++    func savedAccounts(for platform: MusicPlatform) -> [SavedAccountSummary] {
++        savedAccounts.filter { $0.platform == platform }
++    }
++
++    /// 取某已保存账号的原始凭证。C3/C4 的登录/恢复流程用它恢复各自的
++    /// API 单例（本 store 不直接调 API 类）。找不到返回 nil。
++    func credentials(for id: String) -> [String: String]? {
++        records.first(where: { $0.id == id })?.credentials
++    }
++
++    /// 当前激活账号的原始凭证；未激活附加平台时为 nil。
++    func activeCredentials() -> [String: String]? {
++        guard !activeAccountID.isEmpty else { return nil }
++        return credentials(for: activeAccountID)
++    }
++
++    /// 登录成功后保存并激活。只接受附加平台（`.kugou` / `.qishui`），
++    /// 网易云走 `AccountStore`，传 `.netease` 会抛 `unsupportedPlatform`。
++    /// 成功后发 `activePlatformDidChangeNotification`。
++    /// 调用方（C3/C4 登录 UI）在调本方法之前/之后自行恢复其 API 单例，
++    /// 见本文件头注释与 INTERFACE.md。
++    func saveAndActivate(
++        platform: MusicPlatform,
++        credentials: [String: String],
++        nickname incomingNickname: String? = nil,
++        avatarURL incomingAvatar: String? = nil,
++        vipBadge incomingVip: String? = nil
++    ) async throws {
++        guard platform.isExtraPlatform else { throw AuthError.unsupportedPlatform }
++        let uid = Self.extractUserID(platform: platform, credentials: credentials)
++        guard !uid.isEmpty else { throw AuthError.missingIdentity }
++
++        let accountID = "\(platform.scopePrefix):\(uid)"
++        let resolvedName = (incomingNickname?.isEmpty == false ? incomingNickname : credentials["nickname"])
++            ?? "\(platform.displayName)用户"
++        let resolvedAvatar = (incomingAvatar?.isEmpty == false ? incomingAvatar : credentials["avatar"]) ?? ""
++        let resolvedVip = (incomingVip?.isEmpty == false ? incomingVip : Self.extractVipBadge(platform: platform, credentials: credentials)) ?? ""
++
++        let record = SavedRecord(
++            id: accountID,
++            platform: platform,
++            userID: uid,
++            nickname: resolvedName,
++            vipBadge: resolvedVip,
++            avatarURL: resolvedAvatar,
++            credentials: credentials
++        )
++
++        var next = records
++        if let idx = next.firstIndex(where: { $0.id == accountID }) {
++            next[idx] = record
++        } else {
++            guard next.count < AccountSlotPolicy.maxAccounts else {
++                throw AuthError.accountLimitReached
++            }
++            next.append(record)
++        }
++
++        guard Self.saveRecordsToKeychain(next) else { throw AuthError.saveFailed }
++
++        PlayerService.shared.suspendForAccountChange()
++
++        records = next
++        activeAccountID = accountID
++        activePlatform = platform
++        defaults.set(accountID, forKey: Self.activeIDKey)
++        publishState()
++        postActivePlatformDidChange()
++    }
++
++    /// 在已保存的附加平台账号之间切换（只接受本 store 里的 id）。
++    /// 切换后发 `activePlatformDidChangeNotification`，C6 主页订阅它重载。
++    func switchAccount(_ id: String) async throws {
++        guard id != activeAccountID else { return }
++        guard let record = records.first(where: { $0.id == id }) else {
++            throw AuthError.accountNotFound
++        }
++        PlayerService.shared.suspendForAccountChange()
++
++        activeAccountID = record.id
++        activePlatform = record.platform
++        defaults.set(record.id, forKey: Self.activeIDKey)
++        publishState()
++        postActivePlatformDidChange()
++    }
++
++    /// 切回网易云：停用当前附加平台账号（记录保留在 Keychain 里），
++    /// `activePlatform` 回到 `.netease`，发通知。网易云会话本身由
++    /// `AccountStore` 管，本方法不碰它。
++    func switchToNetease() {
++        guard isLoggedIn else {
++            activePlatform = .netease
++            return
++        }
++        PlayerService.shared.suspendForAccountChange()
++        activeAccountID = ""
++        activePlatform = .netease
++        defaults.set("", forKey: Self.activeIDKey)
++        publishState()
++        postActivePlatformDidChange()
++    }
++
++    func removeSavedAccount(_ id: String) throws {
++        guard id != activeAccountID else { throw AuthError.cannotRemoveActive }
++        let next = records.filter { $0.id != id }
++        guard Self.saveRecordsToKeychain(next) else { throw AuthError.saveFailed }
++        records = next
++        publishState()
++    }
++
++    /// 供其他 store / 切换流程调用：停用当前附加平台激活态（不删记录），
++    /// 回到 `.netease`，发通知。
++    func deactivateForSwitch() {
++        guard isLoggedIn else { return }
++        activeAccountID = ""
++        activePlatform = .netease
++        defaults.set("", forKey: Self.activeIDKey)
++        publishState()
++        postActivePlatformDidChange()
++    }
++
++    /// 退出当前激活的附加平台账号：删掉它的保存记录，回到 `.netease`，发通知。
++    /// 只清本地状态；服务端会话由 C3/C4 在调本方法前清掉（或订阅通知后清），
++    /// 见 INTERFACE.md。当前没有激活的附加平台账号时什么都不做。
++    /// 网易云退出登录走 `AccountStore.logout()`，不是这里。
++    func logout() {
++        guard isLoggedIn else { return }
++        let currentID = activeAccountID
++        let next = records.filter { $0.id != currentID }
++        _ = Self.saveRecordsToKeychain(next)
++        records = next
++        activeAccountID = ""
++        activePlatform = .netease
++        defaults.set("", forKey: Self.activeIDKey)
++        publishState()
++        postActivePlatformDidChange()
++    }
++
++    /// C3/C4 刷新到最新昵称/头像/VIP 徽章后，把结果写回保存记录。
++    /// 只更新当前激活账号；未激活附加平台时什么都不做。
++    func updateActiveProfile(nickname: String?, avatarURL: String?, vipBadge: String?) {
++        guard isLoggedIn,
++              let idx = records.firstIndex(where: { $0.id == activeAccountID }) else { return }
++        var next = records
++        if let nickname, !nickname.isEmpty { next[idx].nickname = nickname }
++        if let avatarURL, !avatarURL.isEmpty { next[idx].avatarURL = avatarURL }
++        if let vipBadge { next[idx].vipBadge = vipBadge }
++        guard next[idx] != records[idx], Self.saveRecordsToKeychain(next) else { return }
++        records = next
++        publishState()
++    }
++
++    private func publishState() {
++        savedAccounts = records.map {
++            SavedAccountSummary(
++                id: $0.id,
++                platform: $0.platform,
++                userID: $0.userID,
++                nickname: $0.nickname,
++                vipBadge: $0.vipBadge,
++                avatarURL: $0.avatarURL
++            )
++        }
++        if let active = records.first(where: { $0.id == activeAccountID }) {
++            activePlatform = active.platform
++            userID = active.userID
++            nickname = active.nickname
++            vipBadge = active.vipBadge
++            avatarURL = active.avatarURL
++        } else {
++            activePlatform = .netease
++            userID = ""
++            nickname = ""
++            vipBadge = ""
++            avatarURL = ""
++        }
++    }
++
++    private func postActivePlatformDidChange() {
++        NotificationCenter.default.post(
++            name: Self.activePlatformDidChangeNotification,
++            object: self,
++            userInfo: [
++                Self.activePlatformUserInfoKey: activePlatform.rawValue,
++                Self.activeAccountIDUserInfoKey: activeAccountID,
++            ])
++    }
++
++    // MARK: - 凭证 → 用户标识（供 C7 剪贴板组用）
++
++    /// 剪贴板登录（C7 `LoginTransfer`）校验账号身份的入口。
++    /// 照搬 Antunes 1.1.0 的做法：`extractUserID` 由 private 改为
++    /// `nonisolated static`，再包一层 `transferUserID` 对外。
++    nonisolated static func transferUserID(platform: MusicPlatform, credentials: [String: String]) -> String {
++        extractUserID(platform: platform, credentials: credentials)
++    }
++
++    /// 注意：3.1 里这个方法是 private；Kmusic 里改为 `nonisolated static`
++    ///（不 private），供 `transferUserID` 与 C7 调用。
++    nonisolated static func extractUserID(platform: MusicPlatform, credentials: [String: String]) -> String {
++        switch platform {
++        case .kugou:
++            return (credentials["userid"] ?? credentials["user_id"] ?? "").filter(\.isNumber)
++        case .qishui:
++            return (credentials["user_id"] ?? credentials["userid"] ?? credentials["uid"] ?? "")
++                .trimmingCharacters(in: .whitespacesAndNewlines)
++        case .netease:
++            return ""
++        }
++    }
++
++    private static func extractVipBadge(platform: MusicPlatform, credentials: [String: String]) -> String {
++        switch platform {
++        case .kugou:
++            let vip = Int(credentials["vipType"] ?? credentials["vip_type"] ?? "0") ?? 0
++            return vip > 0 ? "VIP" : ""
++        case .qishui, .netease:
++            return ""
++        }
++    }
++
++    // MARK: - Keychain Persistence
++
++    private static func keychainQuery() -> [String: Any] {
++        [
++            kSecClass as String: kSecClassGenericPassword,
++            kSecAttrService as String: keychainService,
++            kSecAttrAccount as String: savedAccountsAccount,
++        ]
++    }
++
++    private static func loadRecordsFromKeychain() -> [SavedRecord] {
++        var q = keychainQuery()
++        q[kSecReturnData as String] = true
++        q[kSecMatchLimit as String] = kSecMatchLimitOne
++        var result: CFTypeRef?
++        let status = SecItemCopyMatching(q as CFDictionary, &result)
++        guard status == errSecSuccess, let data = result as? Data,
++              let decoded = try? JSONDecoder().decode([SavedRecord].self, from: data) else {
++            return []
++        }
++        return decoded
++    }
++
++    private static func saveRecordsToKeychain(_ list: [SavedRecord]) -> Bool {
++        guard let data = try? JSONEncoder().encode(list) else { return false }
++        let q = keychainQuery()
++        let attrs = [kSecValueData as String: data]
++        var status = SecItemUpdate(q as CFDictionary, attrs as CFDictionary)
++        if status == errSecItemNotFound {
++            var add = q
++            add[kSecValueData as String] = data
++            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
++            status = SecItemAdd(add as CFDictionary, nil)
++        }
++        return status == errSecSuccess
++    }
++}
++
++/// 供 C8 播放来源组用的已保存账号快照（3.1 `SavedPlaybackAccount` 同款，
++/// 平台类型由 3.1 的 `ProviderSongSource` 换成 0.4.0 的 `MusicPlatform`；
++/// 3.1 的定义在 `SettingsManager.swift`，0.4.0 里不存在，故定义在这里）。
++struct SavedPlaybackAccount {
++    let platform: MusicPlatform
++    let id: String
++    var isMember: Bool?
++    let credentials: [String: String]
++    var key: String { platform.rawValue + ":" + id }
++
++    static func memberBadge(_ value: String) -> Bool {
++        let badge = value.trimmingCharacters(in: .whitespacesAndNewlines)
++        return !badge.isEmpty && !["非会员", "普通会员", "会员状态未知"].contains(badge)
++    }
++}
+diff --git a/Sources/Kumone/Core/API/Providers/ExtraPlatformRouter.swift b/Sources/Kumone/Core/API/Providers/ExtraPlatformRouter.swift
+new file mode 100644
+index 0000000..d527527
+--- /dev/null
++++ b/Sources/Kumone/Core/API/Providers/ExtraPlatformRouter.swift
+@@ -0,0 +1,448 @@
++import Foundation
++
++// MARK: - 平台原生 DTO（本层自有，C3/C4 必须按此形状返回）
++//
++// Kumone 0.4.0 里没有 3.1 的 `ProviderSong` / `ProviderPlaylist`，
++// 所以协议方法不返回那些类型，改返回下面这三个轻量 DTO。
++// C3（汽水）/ C4（酷狗）移植时把各自 API 的原始结果包成 DTO 交给 router，
++// 由 router 统一转成 0.4.0 的 `Track` / `PlaylistSummary` / `ToplistItem`。
++// DTO 里只放纯数据（String / Int / [String]），不放平台原生引用。
++
++/// 一首平台原生歌曲。`providerTrackID` 是平台侧取流/歌词的唯一键：
++/// 汽水是 trackID（字符串），酷狗是 hash（字符串）。
++struct ExtraPlatformTrack: Hashable, Sendable {
++    let platform: MusicPlatform
++    let providerTrackID: String
++    let name: String
++    let artistNames: [String]
++    let albumName: String
++    let albumCoverURL: String?
++    let durationMS: Int
++    /// 付费标记（网易云语义：0 免费、1 VIP、4 付费单曲；酷狗/汽水按同款映射）。
++    let fee: Int
++}
++
++/// 一个平台原生歌单/榜单/电台卡片。
++struct ExtraPlatformPlaylist: Hashable, Sendable {
++    let platform: MusicPlatform
++    let providerPlaylistID: String
++    let name: String
++    let coverURL: String?
++    let playCount: Int
++    let trackCount: Int
++    let creatorNickname: String?
++    let copywriter: String?
++}
++
++/// 一条酷狗榜单。`previewTracks` 是榜单前几名的“歌名 - 歌手”预览行，
++/// 对应 0.4.0 `ToplistItem.tracks`（`ToplistTrackPreview(first/second)`）。
++struct ExtraPlatformTopList: Hashable, Sendable {
++    struct Preview: Hashable, Sendable {
++        let first: String
++        let second: String
++    }
++
++    let platform: MusicPlatform
++    let providerListID: String
++    let name: String
++    let coverURL: String?
++    let previewTracks: [Preview]
++}
++
++/// 汽水听歌模式（3.1 `QishuiListeningScenes.swift` 同款结构）。
++///
++/// 所有权说明：这个类型归 B2 平台层所有，定义在这里；C3 组移植
++/// `QishuiListeningScenes.swift`（feed 协议）时**不要重定义它**，
++/// 直接用本类型；`QishuiFeedState` / `feedPage` 等 feed 分页类型归 C3 所有。
++struct QishuiListeningScene: Identifiable, Codable, Hashable, Sendable {
++    let title: String
++    let mode: String
++    let sceneID: Int?
++
++    var id: String { mode }
++
++    static let defaultRecommendation = Self(title: String(localized: "默认推荐"), mode: "default", sceneID: nil)
++
++    static let preferences = [
++        defaultRecommendation,
++        Self(title: String(localized: "熟悉模式"), mode: "familiar", sceneID: nil),
++        Self(title: String(localized: "新鲜模式"), mode: "fresh", sceneID: nil),
++    ]
++}
++
++/// 酷狗主页卡片种类（3.1 `KugouMusicAPI.SongCard` 的子集）。
++/// C4 把它映射到自家的 `SongCard`：hot→`.hot`、forYou→`.forYou`、
++/// hiddenGems→`.hiddenGems`；`classics` / `vip` 不在本层要。
++enum KugouHomeCard: String, Sendable, CaseIterable {
++    case hot
++    case forYou
++    case hiddenGems
++}
++
++// MARK: - 协议：C3/C4 必须实现的契约
++//
++// Router 只依赖这两个协议，绝不直接引用 `QishuiMusicAPI` /
++// `KugouMusicAPI`（本层落地时那两个类还不存在）。
++// C3 让移植后的 `QishuiMusicAPI` 遵循 `QishuiAPIProtocol`，
++// C4 让移植后的 `KugouMusicAPI` 遵循 `KugouAPIProtocol`，
++// 并在登录接线处把实例交给 `ExtraPlatformRouter.shared`：
++//   `ExtraPlatformRouter.shared.qishuiAPI = QishuiMusicAPI.shared`
++//   `ExtraPlatformRouter.shared.kugouAPI = KugouMusicAPI.shared`
++// 未接线时 router 的对应方法抛 `MusicProviderError.unsupported`。
++
++/// 汽水 API 契约（C3 实现）。方法名/参数/返回按 3.1 `QishuiMusicAPI`
++/// 的同功能方法取，返回类型换成本层 DTO（见文件头注释）。
++protocol QishuiAPIProtocol: AnyObject {
++    func listeningScenes() async throws -> [QishuiListeningScene]
++    func sceneTracks(_ scene: QishuiListeningScene) async throws -> [ExtraPlatformTrack]
++    func discoveryRadios() async throws -> [ExtraPlatformPlaylist]
++    func discoveryPlaylists(excluding exposureIDs: [UInt64]) async throws
++        -> (playlists: [ExtraPlatformPlaylist], exposureIDs: [UInt64], hasMore: Bool)
++    func userPlaylists() async throws -> [ExtraPlatformPlaylist]
++    func playlistTracks(playlistID: String) async throws -> [ExtraPlatformTrack]
++    func searchSongs(keyword: String, limit: Int, offset: Int) async throws -> [ExtraPlatformTrack]
++    func searchPlaylists(keyword: String, limit: Int, offset: Int) async throws -> [ExtraPlatformPlaylist]
++    func songURL(providerTrackID: String, quality: String?) async throws -> String?
++    func lyric(providerTrackID: String) async throws -> String?
++    /// 供 store 刷新头像/昵称用（3.1 `profile(credentials:)` 同款）。
++    func refreshedProfile(credentials: [String: String]) async throws -> (nickname: String?, avatarURL: String?)
++    /// 供 store 刷新 VIP 徽章用：返回徽章文案（"" 表示非会员）。
++    /// 3.1 返回的是 `MusicMembership` 枚举，0.4.0 里没有该类型，故返回 String。
++    func vipBadge(credentials: [String: String]) async throws -> String
++}
++
++/// 酷狗 API 契约（C4 实现）。方法名/参数/返回按 3.1 `KugouMusicAPI`
++/// 的同功能方法取，返回类型换成本层 DTO（见文件头注释）。
++///
++/// 注意一个不对称：3.1 的酷狗 API 没有“按关键字搜歌单”的方法，
++/// 所以本协议没有 `searchPlaylists`；router 的酷狗搜索只返回歌曲，
++/// 歌单位为空。C4 若找到对应端点，可在 INTERFACE.md 登记后再补。
++protocol KugouAPIProtocol: AnyObject {
++    func userPlaylists() async throws -> [ExtraPlatformPlaylist]
++    func cardSongs(_ card: KugouHomeCard, limit: Int) async throws -> [ExtraPlatformTrack]
++    func newSongs(limit: Int) async throws -> [ExtraPlatformTrack]
++    func recommendPlaylists(limit: Int) async throws -> [ExtraPlatformPlaylist]
++    func topLists(limit: Int) async throws -> [ExtraPlatformTopList]
++    func playlistTracks(playlistID: String) async throws -> [ExtraPlatformTrack]
++    func searchSongs(keyword: String, limit: Int, offset: Int) async throws -> [ExtraPlatformTrack]
++    func songURL(providerTrackID: String, quality: String?) async throws -> String?
++    func lyric(providerTrackID: String) async throws -> String?
++    /// 供 store 刷新头像/昵称用（3.1 `refreshedProfile(credentials:)` 同款，不抛错）。
++    func refreshedProfile(credentials: [String: String]) async -> (nickname: String?, avatarURL: String?)
++    /// 供 store 刷新 VIP 徽章用：返回徽章文案（"" 表示非会员）。
++    func vipBadge(credentials: [String: String]) async throws -> String
++}
++
++// MARK: - Router
++
++/// 多平台 → Kumone 0.4.0 统一模型的翻译层（B2 多平台路由最小层）。
++///
++/// 对照 Antunes 3.1 的同名文件（1329 行）按 0.4.0 的 `Track`（215 行，
++/// `Sources/Kumone/Core/Models/Track.swift`）与 `PlaylistSummary`
++///（`Sources/Kumone/Core/Models/Models.swift`）重写。
++/// 与 3.1 的关键区别：
++///   * 3.1 用 `ProviderSong` 中间模型 + 磁盘 Catalog 持久化映射；
++///     本层不用中间模型：DTO → `Track` 直接转，映射只放内存注册表
++///     （`trackOrigins` / `playlistOrigins`，重启丢失——取流时查不到
++///     就抛 `missingTrack`，调用方重新加载歌单/搜索即可）。
++///   * 0.4.0 的 `PlaylistSummary` / `ToplistItem` / `SongURLData` 都只有
++///     自定义 `init(from:)`，没有 memberwise init，所以本层用
++///     “拼字典 → JSONDecoder 解码”的方式构造（见 `decodeJSONObject`）。
++///   * 3.1 的 `MusicProviderContext` 取消票据在 0.4.0 里不存在，
++///     本层不做跨调用取消；调用方用 Task 取消即可。
++///   * 网易云分支直接走 0.4.0 现成的 `MusicAPI`，不经过协议。
++@MainActor
++final class ExtraPlatformRouter {
++    static let shared = ExtraPlatformRouter()
++
++    /// C3 接线：`QishuiMusicAPI.shared`（须遵循 `QishuiAPIProtocol`）。
++    var qishuiAPI: (any QishuiAPIProtocol)?
++    /// C4 接线：`KugouMusicAPI.shared`（须遵循 `KugouAPIProtocol`）。
++    var kugouAPI: (any KugouAPIProtocol)?
++
++    /// 统一 `Track.id` → 平台原生曲目（仅内存，重启丢失）。
++    private var trackOrigins: [Int: ExtraPlatformTrack] = [:]
++    /// 统一歌单 id → 平台原生歌单（仅内存，重启丢失）。
++    private var playlistOrigins: [Int: ExtraPlatformPlaylist] = [:]
++
++    private init() {}
++
++    var activePlatform: MusicPlatform { ExtraPlatformAuthStore.shared.activePlatform }
++
++    // MARK: - 汽水
++
++    /// 汽水听歌模式列表（3 个内置偏好 + 服务端下发场景）。
++    /// 仅当 `activePlatform == .qishui` 时可用，否则抛 `unsupported`。
++    func qishuiListeningScenes() async throws -> [QishuiListeningScene] {
++        guard activePlatform == .qishui else { throw MusicProviderError.unsupported }
++        return try await requireQishuiAPI().listeningScenes()
++    }
++
++    /// 某听歌模式的第一页歌曲（连续电台分页不在此：C5 的 `startQishuiScene`
++    /// 直接走 `QishuiMusicAPI.feedPage`，不经过本方法）。
++    func qishuiSceneTracks(_ scene: QishuiListeningScene) async throws -> [Track] {
++        guard activePlatform == .qishui else { throw MusicProviderError.unsupported }
++        let dtos = try await requireQishuiAPI().sceneTracks(scene)
++        return tracks(from: dtos)
++    }
++
++    /// 汽水电台卡片（发现页）。
++    func qishuiDiscoveryRadios() async throws -> [PlaylistSummary] {
++        guard activePlatform == .qishui else { throw MusicProviderError.unsupported }
++        let dtos = try await requireQishuiAPI().discoveryRadios()
++        return try playlists(from: dtos)
++    }
++
++    /// 汽水发现歌单（分页；`excluding` 是已曝光 id，透传给服务端去重）。
++    func qishuiDiscoveryPlaylists(excluding exposureIDs: [UInt64]) async throws
++        -> (playlists: [PlaylistSummary], exposureIDs: [UInt64], hasMore: Bool) {
++        guard activePlatform == .qishui else { throw MusicProviderError.unsupported }
++        let page = try await requireQishuiAPI().discoveryPlaylists(excluding: exposureIDs)
++        return (try playlists(from: page.playlists), page.exposureIDs, page.hasMore)
++    }
++
++    // MARK: - 酷狗
++
++    /// 酷狗主页数据（C6 酷狗主页消费）。
++    /// 架位与 3.1 `KugouHomeData` 对应：`trending` 近期热播、
++    /// `forYou` 专属好歌、`newSongs` 新歌速递、`hiddenGems` 小众宝藏，
++    /// 另加推荐歌单与榜单。3.1 另有的 `newAlbums` / `topArtists`
++    /// 本层暂不提供（待定，见 INTERFACE.md）。
++    struct KugouHomeData {
++        var playlists: [PlaylistSummary] = []
++        var trending: [Track] = []
++        var forYou: [Track] = []
++        var newSongs: [Track] = []
++        var hiddenGems: [Track] = []
++        var toplists: [ToplistItem] = []
++    }
++
++    func kugouHomeDiscovery() async throws -> KugouHomeData {
++        guard activePlatform == .kugou else { throw MusicProviderError.unsupported }
++        let api = try requireKugouAPI()
++        async let playlistsTask = try? api.recommendPlaylists(limit: 30)
++        async let hotTask = try? api.cardSongs(.hot, limit: 30)
++        async let forYouTask = try? api.cardSongs(.forYou, limit: 30)
++        async let newSongsTask = try? api.newSongs(limit: 30)
++        async let gemsTask = try? api.cardSongs(.hiddenGems, limit: 30)
++        async let chartsTask = try? api.topLists(limit: 10)
++        let (lists, hot, forYou, fresh, gems, charts) =
++            await (playlistsTask, hotTask, forYouTask, newSongsTask, gemsTask, chartsTask)
++
++        var out = KugouHomeData()
++        out.playlists = try playlists(from: lists ?? [])
++        if let hot, !hot.isEmpty { out.trending = tracks(from: hot) }
++        if let forYou, !forYou.isEmpty { out.forYou = tracks(from: forYou) }
++        if let fresh, !fresh.isEmpty { out.newSongs = tracks(from: fresh) }
++        if let gems, !gems.isEmpty { out.hiddenGems = tracks(from: gems) }
++        out.toplists = try (charts ?? []).map { try toplistItem(from: $0) }
++        return out
++    }
++
++    // MARK: - 通用入口（按当前激活平台分发）
++
++    /// 当前激活平台账号的歌单。网易云走 `MusicAPI.userPlaylists`；
++    /// 酷狗/汽水走各自协议的 `userPlaylists()`。
++    /// 网易云未登录（无 profile）时返回 []，不抛错。
++    func userPlaylists() async throws -> [PlaylistSummary] {
++        switch activePlatform {
++        case .netease:
++            guard let uid = AccountStore.shared.profile?.userId else { return [] }
++            return try await MusicAPI.userPlaylists(uid: uid)
++        case .kugou:
++            return try playlists(from: requireKugouAPI().userPlaylists())
++        case .qishui:
++            return try playlists(from: requireQishuiAPI().userPlaylists())
++        }
++    }
++
++    /// 搜索。`platform` 为 nil 时用当前激活平台。
++    /// 网易云走 `MusicAPI.search`（全类型）；酷狗只返回歌曲（无歌单搜索端点，
++    /// 见 `KugouAPIProtocol` 注释）；汽水返回歌曲 + 歌单。
++    func search(_ keyword: String, type: MusicAPI.SearchType = .songs,
++                limit: Int = 30, offset: Int = 0,
++                platform: MusicPlatform? = nil) async throws -> MusicAPI.SearchResult {
++        let target = platform ?? activePlatform
++        switch target {
++        case .netease:
++            return try await MusicAPI.search(keyword, type: type, limit: limit, offset: offset)
++        case .kugou:
++            let songs = try await requireKugouAPI().searchSongs(keyword: keyword, limit: limit, offset: offset)
++            return MusicAPI.SearchResult(songs: tracks(from: songs), songCount: songs.count)
++        case .qishui:
++            let api = try requireQishuiAPI()
++            async let songsTask = try? api.searchSongs(keyword: keyword, limit: limit, offset: offset)
++            async let listsTask = try? api.searchPlaylists(keyword: keyword, limit: limit, offset: offset)
++            let (songs, lists) = await (songsTask, listsTask)
++            return MusicAPI.SearchResult(
++                songs: tracks(from: songs ?? []),
++                playlists: try playlists(from: lists ?? []))
++        }
++    }
++
++    /// 取播放直链。网易云走 `MusicAPI.songURL`；酷狗/汽水先查内存注册表
++    /// 找到平台原生曲目 id，再调协议的 `songURL(providerTrackID:quality:)`。
++    /// `level` 是网易云档位名（standard/exhigh/lossless/hires 等），
++    /// 透传给协议方法；C3/C4 各自映射到自家档位（映射表待定，见 INTERFACE.md）。
++    /// 注册表里查不到的 id 抛 `MusicProviderError.missingTrack`
++    ///（通常是重启后恢复的旧队列，调用方应重新加载歌单/搜索）。
++    func songURLs(ids: [Int], level: String) async throws -> [SongURLData] {
++        switch activePlatform {
++        case .netease:
++            return try await MusicAPI.songURL(ids: ids, level: level)
++        case .kugou:
++            let api = try requireKugouAPI()
++            return try await songURLs(ids: ids, level: level) { try await api.songURL(providerTrackID: $0, quality: level) }
++        case .qishui:
++            let api = try requireQishuiAPI()
++            return try await songURLs(ids: ids, level: level) { try await api.songURL(providerTrackID: $0, quality: level) }
++        }
++    }
++
++    private func songURLs(ids: [Int], level: String,
++                         resolve: (String) async throws -> String?) async throws -> [SongURLData] {
++        var out: [SongURLData] = []
++        for id in ids {
++            guard let origin = trackOrigins[id] else { throw MusicProviderError.missingTrack }
++            let url = try await resolve(origin.providerTrackID)
++            let data: SongURLData = try decodeJSONObject([
++                "id": id,
++                "url": url ?? NSNull(),
++                "br": 0,
++                "size": 0,
++                "type": "mp3",
++                "level": level,
++                "fee": origin.fee,
++                "time": origin.durationMS,
++                "code": url == nil ? -1 : 200,
++            ])
++            out.append(data)
++        }
++        return out
++    }
++
++    /// 取歌词。网易云走 `MusicAPI.lyric`；酷狗/汽水走协议的 `lyric`，
++    /// 纯文本包成 `LyricResponse`（只有 `lrc`，无翻译/逐字）。
++    func lyric(id: Int) async throws -> LyricResponse {
++        switch activePlatform {
++        case .netease:
++            return try await MusicAPI.lyric(id: id)
++        case .kugou, .qishui:
++            guard let origin = trackOrigins[id] else { throw MusicProviderError.missingTrack }
++            let text: String?
++            switch activePlatform {
++            case .kugou:
++                text = try await requireKugouAPI().lyric(providerTrackID: origin.providerTrackID)
++            case .qishui:
++                text = try await requireQishuiAPI().lyric(providerTrackID: origin.providerTrackID)
++            case .netease:
++                text = nil
++            }
++            return LyricResponse(lrc: text.map { LyricResponse.LyricBody(lyric: $0) },
++                                 tlyric: nil, romalrc: nil, yrc: nil, ytlrc: nil, yromalrc: nil,
++                                 lyricUser: nil, transUser: nil, nolyric: text == nil, uncollected: nil)
++        }
++    }
++
++    /// 歌单内歌曲。网易云走 `MusicAPI.playlistDetail`；
++    /// 酷狗/汽水查内存注册表找到原生歌单 id，再调协议的 `playlistTracks`。
++    func playlistTracks(id: Int) async throws -> [Track] {
++        switch activePlatform {
++        case .netease:
++            return try await MusicAPI.playlistDetail(id: id).playlist.tracks
++        case .kugou, .qishui:
++            guard let origin = playlistOrigins[id] else { throw MusicProviderError.missingTrack }
++            switch activePlatform {
++            case .kugou:
++                return tracks(from: try await requireKugouAPI().playlistTracks(playlistID: origin.providerPlaylistID))
++            case .qishui:
++                return tracks(from: try await requireQishuiAPI().playlistTracks(playlistID: origin.providerPlaylistID))
++            case .netease:
++                throw MusicProviderError.unsupported
++            }
++        }
++    }
++
++    // MARK: - DTO → 0.4.0 统一模型
++
++    /// DTO → `Track`（0.4.0 `Track` 有 memberwise init，直接构造）。
++    /// 统一 id 用 `ExtraPlatformID.identifier` 生成并登记进 `trackOrigins`，
++    /// 供后续 `songURLs` / `lyric` 反查平台原生 id。
++    /// 注意：`ArtistRef` / `AlbumRef` 的 id 一律填 0——平台原生歌手/专辑 id
++    /// 与网易云 id 不在同一空间，不可混用；需要歌手/专辑详情时 C6 再议。
++    func track(from dto: ExtraPlatformTrack) -> Track {
++        let id = ExtraPlatformID.identifier(provider: dto.platform, kind: "track", value: dto.providerTrackID)
++        trackOrigins[id] = dto
++        return Track(
++            id: id,
++            name: dto.name,
++            artists: dto.artistNames.map { ArtistRef(id: 0, name: $0) },
++            album: AlbumRef(id: 0, name: dto.albumName, picUrl: dto.albumCoverURL),
++            durationMS: dto.durationMS,
++            fee: dto.fee)
++    }
++
++    func tracks(from dtos: [ExtraPlatformTrack]) -> [Track] {
++        dtos.map { track(from: $0) }
++    }
++
++    /// DTO → `PlaylistSummary`。0.4.0 的 `PlaylistSummary` 没有 memberwise
++    /// init，只有自定义 `init(from:)`，所以拼字典走 JSONDecoder。
++    /// 统一 id 用 `ExtraPlatformID.identifier` 生成并登记进 `playlistOrigins`。
++    func playlistSummary(from dto: ExtraPlatformPlaylist) throws -> PlaylistSummary {
++        let id = ExtraPlatformID.identifier(provider: dto.platform, kind: "playlist", value: dto.providerPlaylistID)
++        playlistOrigins[id] = dto
++        var dict: [String: Any] = [
++            "id": id,
++            "name": dto.name,
++            "playCount": dto.playCount,
++            "trackCount": dto.trackCount,
++            "specialType": 0,
++            "privacy": 0,
++            "subscribed": false,
++        ]
++        if let cover = dto.coverURL { dict["picUrl"] = cover }
++        if let copywriter = dto.copywriter { dict["copywriter"] = copywriter }
++        if let creator = dto.creatorNickname {
++            dict["creator"] = ["userId": 0, "nickname": creator]
++        }
++        return try decodeJSONObject(dict)
++    }
++
++    func playlists(from dtos: [ExtraPlatformPlaylist]) throws -> [PlaylistSummary] {
++        try dtos.map { try playlistSummary(from: $0) }
++    }
++
++    /// DTO → `ToplistItem`（同样走 JSONDecoder，见 `playlistSummary` 注释）。
++    func toplistItem(from dto: ExtraPlatformTopList) throws -> ToplistItem {
++        let id = ExtraPlatformID.identifier(provider: dto.platform, kind: "toplist", value: dto.providerListID)
++        var dict: [String: Any] = [
++            "id": id,
++            "name": dto.name,
++            "playCount": 0,
++            "tracks": dto.previewTracks.map { ["first": $0.first, "second": $0.second] },
++        ]
++        if let cover = dto.coverURL { dict["coverImgUrl"] = cover }
++        return try decodeJSONObject(dict)
++    }
++
++    // MARK: - 私有
++
++    private func requireQishuiAPI() throws -> any QishuiAPIProtocol {
++        guard let qishuiAPI else { throw MusicProviderError.unsupported }
++        return qishuiAPI
++    }
++
++    private func requireKugouAPI() throws -> any KugouAPIProtocol {
++        guard let kugouAPI else { throw MusicProviderError.unsupported }
++        return kugouAPI
++    }
++
++    /// 拼好的 `[String: Any]` 字典走 JSON 解码成 0.4.0 模型。
++    /// 用于 `PlaylistSummary` / `ToplistItem` / `SongURLData` 这类
++    /// 只有自定义 `init(from:)` 的类型。字典键必须与模型 `CodingKeys` 一致。
++    private func decodeJSONObject<T: Decodable>(_ dict: [String: Any]) throws -> T {
++        let data = try JSONSerialization.data(withJSONObject: dict)
++        return try JSONDecoder().decode(T.self, from: data)
++    }
++}

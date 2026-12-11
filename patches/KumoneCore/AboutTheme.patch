@@ -1,0 +1,102 @@
+diff --git a/Sources/Kumone/Features/Pages/AppVersionInfo.swift b/Sources/Kumone/Features/Pages/AppVersionInfo.swift
+index 1d7c1c7..23cd298 100644
+--- a/Sources/Kumone/Features/Pages/AppVersionInfo.swift
++++ b/Sources/Kumone/Features/Pages/AppVersionInfo.swift
+@@ -2,12 +2,34 @@ import Foundation
+
+ /// The version footer of the Settings page.
+ enum AppVersionInfo {
++    /// The bundle carrying this code. In the Gnoix plugin build `Bundle.main`
++    /// is the Gnoix host app, so reading the version from it would report the
++    /// host version. `Bundle(for:)` resolves to the bundle containing
++    /// KumoneCore's code — in the plugin build KumoneCore is statically
++    /// linked into the plugin framework, so that is the plugin framework
++    /// bundle, whose Info.plist carries the plugin version; in the standalone
++    /// app build it is the app bundle itself, so behaviour there is unchanged.
++    /// `PlayerService` is the anchor because it is a cross-platform class in
++    /// this same module (this file is also compiled for macOS, so an iOS-only
++    /// class such as `SettingsViewController` cannot be used here).
++    /// Assembly dependency: the plugin framework's Info.plist must carry
++    /// `CFBundleShortVersionString` = the plugin version (as Antunes 1.1.0's
++    /// project.yml does); if the framework bundle has no version key, this
++    /// falls back to `Bundle.main`.
++    private static var bundle: Bundle {
++        let frameworkBundle = Bundle(for: PlayerService.self)
++        if frameworkBundle.infoDictionary?["CFBundleShortVersionString"] != nil {
++            return frameworkBundle
++        }
++        return Bundle.main
++    }
++
+     static var version: String {
+-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
++        bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+     }
+
+     static var build: String? {
+-        Bundle.main.infoDictionary?["CFBundleVersion"] as? String
++        bundle.infoDictionary?["CFBundleVersion"] as? String
+     }
+
+     /// "0.1.0 (2)": version, then build in brackets, both read from the bundle.
+@@ -18,8 +40,8 @@ enum AppVersionInfo {
+
+     static var accessibilityLabel: String {
+         if let build, !build.isEmpty {
+-            return "Kumone, version \(version), build \(build)"
++            return "Kmusic, version \(version), build \(build)"
+         }
+-        return "Kumone, version \(version)"
++        return "Kmusic, version \(version)"
+     }
+ }
+diff --git a/Sources/Kumone/Features/Pages/SettingsViewController+iOS.swift b/Sources/Kumone/Features/Pages/SettingsViewController+iOS.swift
+index ac4531c..a0b222f 100644
+--- a/Sources/Kumone/Features/Pages/SettingsViewController+iOS.swift
++++ b/Sources/Kumone/Features/Pages/SettingsViewController+iOS.swift
+@@ -84,8 +84,9 @@ final class SettingsViewController: SettingsListController, UIDocumentPickerDele
+         sections.append(syncSection())
+         sections.append(accountSection())
+         // Kmusic plugin: update section removed. Self-update is disabled;
+         // updates come from the Gnoix host via manifest updateURL, so the
+         // "启动时自动检查更新" toggle and "检查更新" entry are gone.
+         sections.append(versionSection())
++        sections.append(aboutSection())
+         return sections
+     }
+@@ -543,11 +543,11 @@ final class SettingsViewController: SettingsListController, UIDocumentPickerDele
+     }
+
+     private func versionSection() -> SettingsSection {
+-        var row = SettingsRow(id: "version", title: "Kumone", kind: .custom(
++        var row = SettingsRow(id: "version", title: "Kmusic", kind: .custom(
+             reuseKey: "version",
+             make: {
+                 let name = UILabel()
+-                name.text = "Kumone"
++                name.text = "Kmusic"
+                 name.font = .preferredFont(forTextStyle: .footnote)
+                 name.adjustsFontForContentSizeCategory = true
+                 name.textColor = .secondaryLabel
+@@ -571,6 +571,21 @@ final class SettingsViewController: SettingsListController, UIDocumentPickerDele
+         return SettingsSection(id: "version", rows: [row])
+     }
+
++    /// Kmusic about rows: repository link + author. 0.4.0 has no repo/author
++    /// entry anywhere; the repo row opens the plugin's own repository,
++    /// mirroring Coda's about page (which links its plugin repo).
++    private func aboutSection() -> SettingsSection {
++        var repository = SettingsRow(id: "repository", title: String(localized: "仓库"),
++                                     kind: .navigation(value: nil) {
++                                         if let url = URL(string: "https://github.com/dlyuanfen/kmusic-gnoix-plugin") {
++                                             UIApplication.shared.open(url)
++                                         }
++                                     })
++        repository.subtitle = "dlyuanfen/kmusic-gnoix-plugin"
++        let author = SettingsRow(id: "author", title: String(localized: "作者"), kind: .value("dlyuanfen"))
++        return SettingsSection(id: "about", header: String(localized: "关于"), rows: [repository, author])
++    }
++
+     // MARK: Navigation
+
+     private func openSoundEffects() {

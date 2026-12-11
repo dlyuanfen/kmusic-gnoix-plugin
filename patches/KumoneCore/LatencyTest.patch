@@ -1,0 +1,505 @@
+diff --git a/Sources/Kumone/Core/Player/CustomSources/CustomSourceStore.swift b/Sources/Kumone/Core/Player/CustomSources/CustomSourceStore.swift
+index 69c11b1..897f342 100644
+--- a/Sources/Kumone/Core/Player/CustomSources/CustomSourceStore.swift
++++ b/Sources/Kumone/Core/Player/CustomSources/CustomSourceStore.swift
+@@ -53,6 +53,20 @@ final class CustomSourceStore: ObservableObject {
+     /// Custom sources in unblock order.
+     @Published private(set) var items: [CustomSourceItem] = []
+ 
++    /// Last latency probe per source id: measuring / ms / failed. Memory
++    /// only — cleared on relaunch, like Antunes's `latencies`.
++    @Published private(set) var latencies: [String: Latency] = [:]
++
++    /// One latency probe's outcome, per source id.
++    enum Latency: Equatable {
++        /// A probe is running for this source.
++        case measuring
++        /// Chain + probe time, milliseconds.
++        case measured(milliseconds: Int)
++        /// The probe failed; the message is shown in the UI.
++        case failed(String)
++    }
++
+     let runtime: CustomSourceRuntime
+     private let library: CustomSourceLibrary
+     private let preferences: AudioSourcePreferences
+@@ -62,6 +76,7 @@ final class CustomSourceStore: ObservableObject {
+     private var statuses: [String: CustomSourceItem.Status] = [:]
+     private var errors: [String: String] = [:]
+     private var updateAlerts: [String: CustomSourceScript.UpdateAlert] = [:]
++    private var measurements: [String: Task<Void, Never>] = [:]
+     private var cancellables: Set<AnyCancellable> = []
+ 
+     /// Download limit for an http(s) import.
+@@ -235,6 +250,8 @@ final class CustomSourceStore: ObservableObject {
+         statuses[id] = nil
+         errors[id] = nil
+         updateAlerts[id] = nil
++        measurements.removeValue(forKey: id)?.cancel()
++        latencies[id] = nil
+         preferences.audioSourceOrder.removeAll { $0 == .custom(id) }
+         let runtime = runtime
+         Task { await runtime.evict(id: id) }
+@@ -267,6 +284,8 @@ final class CustomSourceStore: ObservableObject {
+             let runtime = runtime
+             Task { await runtime.evict(id: id) }
+             statuses[id] = nil
++            measurements.removeValue(forKey: id)?.cancel()
++            latencies[id] = nil
+         }
+         errors[id] = nil
+         rebuildItems()
+@@ -294,6 +313,45 @@ final class CustomSourceStore: ObservableObject {
+         return statuses[id] ?? .unknown
+     }
+ 
++    // MARK: - Latency
++
++    /// True while any source's probe is running.
++    var isMeasuringLatency: Bool { latencies.values.contains(.measuring) }
++
++    /// Probes every enabled custom source in parallel. Only ever started
++    /// from the user tapping 检测延迟 (settings list or detail page) or
++    /// opening a source's detail page — never automatically, and never
++    /// for a disabled source.
++    func measureLatencies() {
++        for record in records where record.isEnabled { measureLatency(record.id) }
++    }
++
++    /// Probes one source (no-op when disabled or unknown); a second call
++    /// while a probe runs returns the running task instead of starting
++    /// another. Results live only in `latencies` (memory, cleared on
++    /// relaunch) — nothing here touches `audioSourceOrder`.
++    @discardableResult
++    func measureLatency(_ id: String) -> Task<Void, Never>? {
++        if let running = measurements[id] { return running }
++        guard let record = records.first(where: { $0.id == id && $0.isEnabled }) else { return nil }
++        latencies[id] = .measuring
++        let task = Task {
++            let result: Latency
++            do {
++                let ms = try await CustomSourceLatencyProbe.measure(
++                    runtime: runtime, record: record, songLookup: songLookup)
++                result = .measured(milliseconds: ms)
++            } catch {
++                result = .failed(error.localizedDescription)
++            }
++            guard !Task.isCancelled else { return }
++            measurements[id] = nil
++            latencies[id] = result
++        }
++        measurements[id] = task
++        return task
++    }
++
+     // MARK: - Combined order
+ 
+     /// Reorders the combined list (`sources` offsets).
+diff --git a/Sources/Kumone/Features/Pages/CustomSourcePresentation.swift b/Sources/Kumone/Features/Pages/CustomSourcePresentation.swift
+index 73de0e9..03be4f4 100644
+--- a/Sources/Kumone/Features/Pages/CustomSourcePresentation.swift
++++ b/Sources/Kumone/Features/Pages/CustomSourcePresentation.swift
+@@ -26,6 +26,42 @@ extension CustomSourceItem.Status {
+     }
+ }
+ 
++extension CustomSourceStore.Latency {
++    /// Antunes's thresholds, kept so the same number reads the same
++    /// everywhere: <1000 ms fast, <3000 ms medium, otherwise slow.
++    enum Tone { case measuring, fast, medium, slow, failed }
++
++    var tone: Tone {
++        switch self {
++        case .measuring: return .measuring
++        case .measured(let milliseconds):
++            switch milliseconds {
++            case ..<1000: return .fast
++            case ..<3000: return .medium
++            default: return .slow
++            }
++        case .failed: return .failed
++        }
++    }
++
++    /// The short text for a list subtitle: "123 ms" / "检测中…" /
++    /// "检测失败". The failure's message stays out of the list — the
++    /// detail page shows it.
++    var shortText: String {
++        switch self {
++        case .measuring: return String(localized: "检测中…")
++        case .measured(let milliseconds): return "\(milliseconds) ms"
++        case .failed: return String(localized: "检测失败")
++        }
++    }
++
++    /// The failure message, if this probe failed.
++    var failureMessage: String? {
++        if case .failed(let message) = self { return message }
++        return nil
++    }
++}
++
+ extension CustomSourceItem {
+     /// The list row's subtitle: version/author, then the status.
+     var listSubtitle: String {
+@@ -36,6 +72,14 @@ extension CustomSourceItem {
+         return parts.joined(separator: " · ")
+     }
+ 
++    /// The list row's subtitle with the probe result appended:
++    /// "v1.2 · 作者 · 可用 · 123 ms". No latency yet → the plain
++    /// subtitle, unchanged.
++    func listSubtitle(latency: CustomSourceStore.Latency?) -> String {
++        guard let latency else { return listSubtitle }
++        return listSubtitle + " · " + latency.shortText
++    }
++
+     var homepageURL: URL? {
+         let trimmed = metadata.homepage.trimmingCharacters(in: .whitespaces)
+         guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+diff --git a/Sources/Kumone/Features/Pages/CustomSourceSettings+iOS.swift b/Sources/Kumone/Features/Pages/CustomSourceSettings+iOS.swift
+index bb8e1c2..cb4697f 100644
+--- a/Sources/Kumone/Features/Pages/CustomSourceSettings+iOS.swift
++++ b/Sources/Kumone/Features/Pages/CustomSourceSettings+iOS.swift
+@@ -39,6 +39,16 @@ final class CustomSourceDetailController: SettingsListController {
+                 self.setNeedsRowsUpdate()
+             }
+             .store(in: &bag)
++        // A probe finishing (or starting) rebuilds the rows, so the 延迟
++        // row and the 检测延迟 button follow the measurement.
++        store.$latencies
++            .sinkOnMain { [weak self] _ in self?.setNeedsRowsUpdate() }
++            .store(in: &bag)
++        // Measure on entry, once per launch: the list already shows a
++        // stored result, so only probe when this source has none yet.
++        if store.latencies[sourceID] == nil {
++            _ = store.measureLatency(sourceID)
++        }
+     }
+ 
+     override func makeSections() -> [SettingsSection] {
+@@ -89,6 +99,30 @@ final class CustomSourceDetailController: SettingsListController {
+                                kind: .button(destructive: false, busy: verifying) { [weak self] in self?.verify() })
+         test.image = "checkmark.seal"
+         status.append(test)
++        // Latency probe: the measured value in Antunes's colours, or the
++        // failure in red with its message. The button re-probes on tap;
++        // the busy spinner follows the store's in-flight probe.
++        let latency = store.latencies[sourceID]
++        let latencyText: String
++        switch latency {
++        case .none:
++            latencyText = String(localized: "未检测")
++        case .measuring:
++            latencyText = String(localized: "检测中…")
++        case .measured(let milliseconds):
++            latencyText = "\(milliseconds) ms"
++        case .failed(let message):
++            latencyText = String(localized: "检测失败：\(message)")
++        }
++        status.append(textRow("latency", String(localized: "延迟"), latencyText, color: Self.latencyColor(latency)))
++        var latencyButton = SettingsRow(id: "measureLatency", title: String(localized: "检测延迟"),
++                                        kind: .button(destructive: false, busy: latency == .measuring) { [weak self] in
++                                            guard let self else { return }
++                                            _ = store.measureLatency(sourceID)
++                                        })
++        latencyButton.image = "speedometer"
++        latencyButton.isEnabled = item.isEnabled
++        status.append(latencyButton)
+         var log = SettingsRow(id: "log", title: String(localized: "诊断日志"), kind: .navigation(value: nil) { [weak self] in
+             guard let self else { return }
+             navigationController?.pushViewController(CustomSourceLogController(sourceID: sourceID), animated: true)
+@@ -97,7 +131,7 @@ final class CustomSourceDetailController: SettingsListController {
+         status.append(log)
+ 
+         var sections = [
+-            SettingsSection(id: "status", footer: String(localized: "「测试」会重新启动脚本并检查它能提供哪些音源。"), rows: status),
++            SettingsSection(id: "status", footer: String(localized: "「测试」会重新启动脚本并检查它能提供哪些音源。「检测延迟」用固定探测歌实测取链加探头全程耗时，只在点按时测。"), rows: status),
+         ]
+         if let alert = item.updateAlert {
+             var rows = [textRow("updateLog", String(localized: "更新说明"), alert.log.isEmpty ? "—" : alert.log)]
+@@ -125,6 +159,17 @@ final class CustomSourceDetailController: SettingsListController {
+         return nil
+     }
+ 
++    /// Antunes's thresholds: <1 s green, <3 s orange, otherwise red;
++    /// failed probes read red, measuring / unmeasured read secondary.
++    private static func latencyColor(_ latency: CustomSourceStore.Latency?) -> UIColor {
++        switch latency?.tone {
++        case .fast: return .systemGreen
++        case .medium: return .systemOrange
++        case .slow, .failed: return .systemRed
++        case .measuring, nil: return .secondaryLabel
++        }
++    }
++
+     /// A title over wrapping text (descriptions, links, errors).
+     private func textRow(_ id: String, _ title: String, _ text: String, color: UIColor = .secondaryLabel) -> SettingsRow {
+         var row = SettingsRow(id: id, title: title, subtitle: text, kind: .custom(reuseKey: "text", make: { DetailTextRowView() }, update: { view in
+diff --git a/Sources/Kumone/Features/Pages/SettingsViewController+iOS.swift b/Sources/Kumone/Features/Pages/SettingsViewController+iOS.swift
+index ac4531c..387ca6a 100644
+--- a/Sources/Kumone/Features/Pages/SettingsViewController+iOS.swift
++++ b/Sources/Kumone/Features/Pages/SettingsViewController+iOS.swift
+@@ -147,8 +147,9 @@ final class SettingsViewController: SettingsListController, UIDocumentPickerDele
+             }
+             row.reorderable = true
+             if let item = items[entry.id] {
+-                row.subtitle = item.listSubtitle
+-                row.subtitleColor = item.status.isFailure ? .systemRed : .secondaryLabel
++                let latency = sources.latencies[item.id]
++                row.subtitle = item.listSubtitle(latency: latency)
++                row.subtitleColor = latency?.tone == .failed || item.status.isFailure ? .systemRed : .secondaryLabel
+                 row.tapAction = { [weak self] in self?.openCustomSource(item.id) }
+                 row.deleteAction = { [weak self] in self?.confirmDelete(item) }
+             }
+@@ -158,6 +159,19 @@ final class SettingsViewController: SettingsListController, UIDocumentPickerDele
+             reuseKey: "import",
+             make: { [weak self] in self?.makeImportButton() ?? UIView() },
+             update: { _ in })))
++        // Batch latency probe, next to the import row: only ever started
++        // by tapping it, never automatically. Disabled with no enabled
++        // custom source; the spinner shows while any probe runs.
++        var latencyRow = SettingsRow(id: "measureLatencies",
++                                     title: sources.isMeasuringLatency
++                                         ? String(localized: "正在检测延迟…")
++                                         : String(localized: "检测延迟"),
++                                     kind: .button(destructive: false, busy: sources.isMeasuringLatency) { [weak self] in
++                                         self?.sources.measureLatencies()
++                                     })
++        latencyRow.image = "speedometer"
++        latencyRow.isEnabled = sources.hasEnabledSources
++        rows.append(latencyRow)
+         return SettingsSection(id: "sources", header: String(localized: "音源"),
+                                footer: CustomSourceImport.footer, rows: rows)
+     }
+diff --git a/Sources/Kumone/Core/Player/CustomSources/CustomSourceLatency.swift b/Sources/Kumone/Core/Player/CustomSources/CustomSourceLatency.swift
+new file mode 100644
+index 0000000..7820c09
+--- /dev/null
++++ b/Sources/Kumone/Core/Player/CustomSources/CustomSourceLatency.swift
+@@ -0,0 +1,225 @@
++import Foundation
++
++/// Measures how long one imported LX source takes to serve a real audio
++/// URL for a fixed probe song, then proves the URL is audio with a
++/// 42-byte ranged read — the design Antunes 3.1 shipped in
++/// `CustomSourceResolver.measureLatency`.
++///
++/// What the number means: chain time (`musicUrl` inside the script,
++/// including its own search) plus the probe of the audio server. It is
++/// NOT a network ping: a script that searches slowly scores slowly even
++/// on a fast connection. Different sources may serve different quality
++/// tiers for the same probe song, so milliseconds compare speed only,
++/// never quality.
++///
++/// The probe song is 《海阔天空》/Beyond, 326 s — every LX source knows
++/// it. Platforms are tried kg, kw, then wy: kg/kw go through the
++/// built-in providers' searches (no NetEase login needed), wy only needs
++/// the track id (347230) and works without any account. `tx`/`mg` are
++/// not tried: 0.4.0 has no way to find a QQ/Migu id for a song
++/// (`CustomAudioSourceProvider`: "tx and mg need ids Kumone cannot
++/// find"), so a script serving only those can never resolve a track here
++/// either. On `requestTimedOut` the probe stops switching platforms,
++/// like Antunes: the script (or its network) is wedged, and trying
++/// another platform would only burn the remaining budget.
++enum CustomSourceLatencyProbe {
++    /// Fixed probe song: 《海阔天空》/Beyond, 326 s (NetEase id 347230).
++    static let probeTrack = Track(
++        id: 347230,
++        name: "海阔天空",
++        artists: [ArtistRef(id: 0, name: "Beyond")],
++        album: AlbumRef(id: 0, name: "海阔天空", picUrl: nil),
++        durationMS: 326_000
++    )
++
++    /// LX sources tried, in order: Kugou, Kuwo, then NetEase.
++    static let probeSources = ["kg", "kw", "wy"]
++
++    /// Whole-probe budget per source: chain + probe. The script's own
++    /// `musicUrl` timeout (15 s) is longer on purpose — this cap fires
++    /// first. Init time is NOT counted: callers must make sure the
++    /// runtime is already initialised (via `capabilities(for:)`) before
++    /// the clock starts.
++    static let totalTimeout: TimeInterval = 10
++
++    /// Bytes read from the audio server to prove the URL is audio.
++    static let probeByteCount = 42
++
++    /// Runs the probe against an already-initialised runtime and returns
++    /// the chain + probe time in milliseconds. Throws the first error
++    /// when no platform yields a verified audio URL.
++    static func measure(
++        runtime: CustomSourceRuntime,
++        record: CustomSourceRecord,
++        songLookup: any CustomSourceSongLookup
++    ) async throws -> Int {
++        let capabilities = try await runtime.capabilities(for: record)
++        let platforms = probeSources.filter(capabilities.supportsMusicURL)
++        guard !platforms.isEmpty else { throw CustomSourceError.unsupportedSource }
++        return try await withTimeout(totalTimeout) {
++            try await measureUntimed(
++                runtime: runtime, record: record, capabilities: capabilities,
++                platforms: platforms, songLookup: songLookup)
++        }
++    }
++
++    private static func measureUntimed(
++        runtime: CustomSourceRuntime,
++        record: CustomSourceRecord,
++        capabilities: CustomSourceScript.Capabilities,
++        platforms: [String],
++        songLookup: any CustomSourceSongLookup
++    ) async throws -> Int {
++        var firstError: Error?
++        for platform in platforms {
++            try Task.checkCancellation()
++            do {
++                guard let info = try await musicInfo(for: platform, songLookup: songLookup) else { continue }
++                let quality = LXQuality.pick(
++                    preferred: LXQuality(.standard),
++                    available: capabilities.sources[platform]?.qualitys ?? []
++                )
++                let clock = ContinuousClock()
++                let start = clock.now
++                let url = try await runtime.musicURL(
++                    for: record, source: platform, quality: quality, musicInfoJSON: LXMusicInfo.json(info)
++                )
++                guard try await audioFile(at: url, durationMS: probeTrack.durationMS) != nil else {
++                    throw CustomSourceError.requestFailed("音频服务器没有返回数据")
++                }
++                let elapsed = (clock.now - start).components
++                return max(1, Int(elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000))
++            } catch is CancellationError {
++                throw CancellationError()
++            } catch {
++                firstError = firstError ?? error
++                if case CustomSourceError.requestTimedOut = error { break }
++            }
++        }
++        throw firstError ?? CustomSourceError.unsupportedSource
++    }
++
++    private static func musicInfo(
++        for platform: String,
++        songLookup: any CustomSourceSongLookup
++    ) async throws -> [String: Any]? {
++        switch platform {
++        case "wy":
++            // The NetEase id is the probe song itself; no login, no search.
++            return LXMusicInfo.netease(probeTrack)
++        case "kw":
++            return try await songLookup.kuwo(for: probeTrack).map { LXMusicInfo.kuwo(probeTrack, song: $0) }
++        case "kg":
++            return try await songLookup.kugou(for: probeTrack).map { LXMusicInfo.kugou(probeTrack, song: $0) }
++        default:
++            return nil
++        }
++    }
++
++    /// Runs `operation` with a hard `seconds` cap; the timeout surfaces
++    /// as `requestTimedOut`, the same error the script runtime reports.
++    private static func withTimeout<T: Sendable>(
++        _ seconds: TimeInterval,
++        operation: @escaping @Sendable () async throws -> T
++    ) async throws -> T {
++        try await withThrowingTaskGroup(of: T.self) { group in
++            group.addTask { try await operation() }
++            group.addTask {
++                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
++                throw CustomSourceError.requestTimedOut
++            }
++            guard let first = try await group.next() else { throw CustomSourceError.requestTimedOut }
++            group.cancelAll()
++            return first
++        }
++    }
++
++    // MARK: - Audio probe
++
++    private static let probeSession: URLSession = {
++        let configuration = URLSessionConfiguration.ephemeral
++        configuration.httpCookieStorage = nil
++        configuration.httpShouldSetCookies = false
++        configuration.timeoutIntervalForRequest = 6
++        return URLSession(configuration: configuration)
++    }()
++
++    /// Minimum bitrate of a real song (half for MP4): below it the URL is
++    /// a trial snippet, not the song.
++    private static let minimumBitrate: Double = 96_000
++
++    private enum ProbeResult { case file(Probe), refused(Int), notAudio, unknown }
++
++    private struct Probe {
++        let header: Data
++        let byteCount: Double?
++        var isMP4: Bool { header.count >= 8 && header.dropFirst(4).prefix(4).elementsEqual(Data("ftyp".utf8)) }
++        var isFLAC: Bool { header.count >= 4 && header.prefix(4).elementsEqual(Data("fLaC".utf8)) }
++    }
++
++    /// Proves `url` serves a full audio file: a 42-byte ranged read whose
++    /// MIME is not html/json and whose total size implies at least a
++    /// real-song bitrate. Returns nil when the server cannot be judged —
++    /// the latency probe treats that as a failure, since it cannot prove
++    /// the URL is audio.
++    private static func audioFile(at url: URL, durationMS: Int) async throws -> (file: Probe, bitrate: Double?)? {
++        var result = await probe(url, ranged: true)
++        if case .refused = result { result = await probe(url, ranged: false) }
++        let file: Probe
++        switch result {
++        case .file(let found): file = found
++        case .refused(let status): throw CustomSourceError.requestFailed("播放地址已失效（HTTP \(status)）")
++        case .notAudio: throw CustomSourceError.requestFailed("返回的不是音频文件")
++        case .unknown: return nil
++        }
++        let seconds = Double(durationMS) / 1000
++        let bitrate: Double? = (file.byteCount != nil && seconds > 10) ? (file.byteCount! * 8 / seconds) : nil
++        let minimum = file.isMP4 ? minimumBitrate / 2 : minimumBitrate
++        if let bitrate, bitrate < minimum { throw CustomSourceError.requestFailed("仅提供试听片段") }
++        return (file, bitrate)
++    }
++
++    private static func probe(_ url: URL, ranged: Bool) async -> ProbeResult {
++        var request = URLRequest(url: url, timeoutInterval: 4)
++        if ranged { request.setValue("bytes=0-41", forHTTPHeaderField: "Range") }
++        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
++        guard let (bytes, response) = try? await probeSession.bytes(for: request),
++              let http = response as? HTTPURLResponse else { return .unknown }
++        guard (200...299).contains(http.statusCode) else {
++            return (400...499).contains(http.statusCode) ? .refused(http.statusCode) : .unknown
++        }
++        let type = http.mimeType?.lowercased() ?? ""
++        if type == "text/html" || type == "application/json" { return .notAudio }
++        var header = Data()
++        do {
++            for try await byte in bytes {
++                header.append(byte)
++                if header.count == probeByteCount { break }
++            }
++        } catch { return .unknown }
++        let total: Double?
++        if http.statusCode == 206,
++           let range = http.value(forHTTPHeaderField: "Content-Range"),
++           let size = range.split(separator: "/").last.flatMap({ Double($0) }) {
++            total = size
++        } else if http.statusCode == 200, http.expectedContentLength > 0 {
++            total = Double(http.expectedContentLength)
++        } else {
++            total = nil
++        }
++        return .file(Probe(header: header, byteCount: total))
++    }
++}
++
++// NOTE (A9, for the coordinator — parse-time latency ordering, NOT
++// implemented here): the "按延迟排序" button was deliberately left out
++// of this patch. The landing point, when it is built, is
++// `CustomSourceStore.unblockProviders(quality:)` (reached via
++// `AudioSourceLineup.current()`): sort the returned custom providers by
++// this launch's measured `latencies[id]` — measured sources ascending,
++// unmeasured last in the user's order — and never write
++// `preferences.audioSourceOrder`. Boundaries: only this launch's measured
++// values (an expired or unmeasured value must not reorder anything);
++// never re-probe during resolve (no measuring on the playback path);
++// latency only orders the custom-source layer, never the
++// official → other-logged-in-platform → custom layer order.

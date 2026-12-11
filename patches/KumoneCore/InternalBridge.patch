@@ -1,0 +1,41 @@
+diff --git a/Sources/Kumone/KmusicInternalBridge.swift b/Sources/Kumone/KmusicInternalBridge.swift
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/Sources/Kumone/KmusicInternalBridge.swift
+@@ -0,0 +1,34 @@
++import UIKit
++
++// KmusicInternalBridge — 必须放进 KumoneCore 模块内部才能编过。
++//
++// 与 Antunes 1.1.0 的 AntunesPluginBridge.swift 同款做法：PlayerService /
++// SettingsSheetController 在 KumoneCore 里是 internal，插件 target
++// （KmusicPlugin）访问不到；这里以 public API 的形式暴露给插件 target。
++// 只暴露插件真正需要的三个操作，不要把整个 PlayerService 公开化。
++//
++// 引用核对（Kumone 0.4.0）：
++//   PlayerService.shared.pause() / .checkpointPlayback()
++//     （Core/Player/PlayerServiceIOS.swift:481 / :1816；iOS 版）
++//   SettingsSheetController: internal final class（Features/Pages/SettingsViewController+iOS.swift:10），
++//     init() 在 :13。
++// 注意：本文件只在 iOS 构建里用（插件与 IPA 都是 iOS-only）；不要拿到 macOS 构建里。
++
++@MainActor
++public enum KmusicInternalBridge {
++
++    /// 记一次播放进度检查点（切走 tab / 卸载时调）。不断播。
++    public static func checkpointPlayback() {
++        PlayerService.shared.checkpointPlayback()
++    }
++
++    /// 暂停播放。只留给用户操作 / 系统音频打断，不要在
++    /// moduleDidDeactivate() 里调——切走 tab 不是停播的理由。
++    public static func pausePlayback() {
++        PlayerService.shared.pause()
++    }
++
++    /// 插件设置页。SettingsSheetController 是 internal，这里是唯一能包出它的地方。
++    public static func makeSettingsViewController() -> UIViewController {
++        SettingsSheetController()
++    }
++}

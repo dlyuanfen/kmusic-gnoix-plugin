@@ -1,0 +1,2278 @@
+diff --git a/Sources/Kumone/Core/API/Providers/KugouMusicAPI.swift b/Sources/Kumone/Core/API/Providers/KugouMusicAPI.swift
+new file mode 100644
+index 0000000..002b65c
+--- /dev/null
++++ b/Sources/Kumone/Core/API/Providers/KugouMusicAPI.swift
+@@ -0,0 +1,2056 @@
++// Adapted from XIaodou0416/Beans-Music (MIT); see ThirdPartyNotices/Beans-Music.md.
++// Ported from Antunes 3.1 `KugouMusicAPI.swift` (3412 lines) for Kmusic / Kumone 0.4.0.
++//
++// 只移植 B2 协议 `KugouAPIProtocol`（INTERFACE.md §3.3）需要的部分，不要全盘照搬。
++// 3.1 里没有移植的东西（见 VERIFICATION.md §5）：歌单增删改、评论、私人 FM /
++// 每日推荐、新专辑 / 热门歌手、歌手 / 专辑搜索、历史 / 听歌排行、云盘上传下载、
++// 歌单搜索（3.1 有，协议未要，见 VERIFICATION.md §7 出入登记）、热搜词、
++// 关注歌手、设备注册（`registerDevice`，只给歌单写操作用）、AES 加解密（同上）。
++//
++// 身份区分（不要混用）：本类是“登录官方”酷狗——扫码登录后的 token 会话，
++// 服务于“我的歌单 / VIP / 官方取流”。Kumone 0.4.0 自带的
++// `KugouAudioSourceProvider`（Core/Player/，匿名备用音源，用酷狗公开搜索给
++// 网易云灰歌解锁）是第三方 / unblock 层，不动它；两个身份的请求头、签名、
++// 凭证绝不混用。
++//
++// 档位映射（INTERFACE.md §4.1 待定项，由 C4 定；定后应补进 INTERFACE.md §3.3）：
++// router 传进来的是网易云档位名，本类按下表映射到酷狗档位：
++//   standard → 128k | higher → 320k | exhigh → 320k
++//   lossless → flac | hires → high | 未传 / 未知 → exhigh（320k，
++//   3.1 `ProviderAudioQuality.current` 同款默认值）。
++// 取流时按档位从高到低回落（先 v5/url，再 tracker，再网页通道）。
++import CryptoKit
++import Foundation
++import Security
++
++/// 登录官方酷狗的 API：扫码登录 + 歌单 / 搜索 / 榜单 / 取流。
++///
++/// 遵循 B2 的 `KugouAPIProtocol`（定义在 `ExtraPlatformRouter.swift`），
++/// 由 router 转成 0.4.0 的 `Track` / `PlaylistSummary` / `ToplistItem`。
++/// 登录态取自 `KugouMusicAuth.shared`（token + userid + mid + dfid），
++/// 以 Cookie 头形式随请求发送；未登录时公开接口仍可返回数据，登录后
++/// “专属好歌”等卡片按账号推荐，我的歌单需要登录。
++final class KugouMusicAPI: KugouAPIProtocol, @unchecked Sendable {
++    static let shared = KugouMusicAPI()
++
++    private let gateway = "https://gateway.kugou.com"
++    private let loginBase = "https://login-user.kugou.com"
++    // Keep the app's existing login flow, but use the current public KuGouMusicApi
++    // request profile for search, recommendations, charts, FM, and playback.
++    private let upstreamAppID = "1005"
++    private let upstreamClientVersion = "20489"
++    private let upstreamSignSalt = "OIlwieks28dk2k092lksi2UIkp"
++    private let appid = "3116"
++    private let clientver = "11440"
++    private let qrAppid = "1001"
++    private let qrSrcAppid = "2919"
++    private let androidSignKey = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA"
++    private let webSignKey = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
++    private let playSalt = "kgcloudv2"
++    private let androidUA = "Android15-1070-11440-46-0-DiscoveryDRADProtocol-wifi"
++    private let rsaPublicKeyBase64 = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDECi0Np2UR87scwrvTr72L6oO01rBbbBPriSDFPxr3Z5syug0O24QyQO8bg27+0+4kBzTBTBOZ/WWU0WryL1JSXRTXLgFVxtzIY41Pe7lPOgsfTCn5kZcvKhYKJesKnnJDNr5/abvTGf+rHG3YRwsCHcQ08/q6ifSioBszvb3QiwIDAQAB"
++
++    private let session: URLSession
++
++    init() {
++        let config = URLSessionConfiguration.ephemeral
++        config.timeoutIntervalForRequest = 18
++        config.httpShouldSetCookies = false
++        config.httpCookieAcceptPolicy = .never
++        config.httpCookieStorage = nil
++        session = URLSession(configuration: config)
++    }
++
++    // MARK: - 登录（扫码）
++
++    struct QRLogin: Equatable {
++        let key: String
++        let url: String
++    }
++
++    enum QRState: Equatable {
++        case waiting
++        case scanned
++        case expired
++        case success([String: String])
++        case error(String)
++    }
++
++    /// 取扫码登录 key 与二维码内容。UI 组用 `QRLogin.url` 生成二维码图，
++    /// 用户用酷狗音乐 App 扫码确认；再用 `pollQR(key:)` 轮询。
++    func qrKey() async throws -> QRLogin {
++        KugouMusicAuth.shared.prepareDevice()
++        let qrcodeText = "https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=\(appid)&"
++        let response = try await gatewayRequest(
++            "/v2/qrcode",
++            baseURL: loginBase,
++            signType: .web,
++            params: [
++                "appid": qrAppid,
++                "type": "1",
++                "plat": "4",
++                "qrcode_txt": qrcodeText,
++                "srcappid": qrSrcAppid,
++            ],
++            headers: [
++                "User-Agent": Self.browserUA,
++                "x-router": "login-user.kugou.com",
++            ]
++        )
++        let json = response.json
++        let key = Self.deepString(json, names: ["qrcode", "key"])
++        guard !key.isEmpty else { throw KugouRequestError.unknown("酷狗二维码生成失败") }
++        return QRLogin(key: key, url: "https://h5.kugou.com/apps/loginQRCode/html/index.html?qrcode=\(Self.urlEncode(key))")
++    }
++
++    /// 轮询扫码结果。UI 组约每 3 秒调一次；`.success(credentials)` 后调
++    /// `ExtraPlatformAuthStore.saveAndActivate` 落盘，再调
++    /// `KugouMusicAuth.shared.restore(credentials)` 恢复本单例
++    ///（顺序与完整流程见 VERIFICATION.md §6）。
++    func pollQR(key: String) async throws -> QRState {
++        let response = try await gatewayRequest(
++            "/v2/get_userinfo_qrcode",
++            baseURL: loginBase,
++            signType: .web,
++            params: [
++                "plat": "4",
++                "appid": appid,
++                "srcappid": qrSrcAppid,
++                "qrcode": key,
++            ],
++            headers: [
++                "User-Agent": Self.browserUA,
++                "x-router": "login-user.kugou.com",
++            ]
++        )
++        try Task.checkCancellation()
++        let json = response.json
++        let status = Self.deepInt(json, names: ["status"])
++        let token = Self.deepString(json, names: ["token", "user_token", "access_token", "key"])
++        let userId = Self.deepString(json, names: ["userid", "user_id", "uid", "kugooid", "kugouid"]).filter(\.isNumber)
++        guard !token.isEmpty, !userId.isEmpty else {
++            if status == 2 { return .scanned }
++            if status == 3 { return .expired }
++            return .waiting
++        }
++        let nick = Self.deepString(json, names: ["nickname", "nick", "username", "user_name", "uname"])
++        let avatar = Self.deepString(json, names: ["avatar", "pic", "img", "headpic", "user_pic", "userpic"])
++        let vip = Self.deepInt(json, names: ["vip_type", "vipType", "viptype", "isvip", "is_vip", "vip"])
++        try Task.checkCancellation()
++        var credentials = KugouMusicAuth.shared.exportedCredentials
++        credentials["userid"] = userId
++        credentials["token"] = token
++        credentials["nickname"] = nick.isEmpty ? "酷狗音乐用户 \(userId)" : nick
++        credentials["avatar"] = avatar
++        credentials["vipType"] = "\(vip)"
++        return .success(credentials)
++    }
++
++    // MARK: - 接线
++
++    /// 接线（INTERFACE.md §3.4）：把本单例交给 B2 router。须在主线程调
++    /// （router 是 `@MainActor`）。登录 UI 在启动 / 登录成功后调一次即可；
++    /// 未接线时 router 的酷狗入口抛 `MusicProviderError.unsupported`。
++    @MainActor
++    static func connectToRouter() {
++        ExtraPlatformRouter.shared.kugouAPI = shared
++    }
++
++    // MARK: - 内部模型
++
++    /// 酷狗原生歌曲（本文件内的中间形态；发给 router 前转 `ExtraPlatformTrack`）。
++    /// `hash` 是取流 / 歌词的唯一键；`albumAudioId` 是兜底键。
++    /// 注意：`albumId` / `mixSongID` / `qualityHashes` 当前没有读取方
++    ///（3.1 里它们供歌单编辑与取流刷新用，本补丁未移植那些方法），
++    /// 这里按 3.1 原样保留，供后续补丁用；类型特意不写 private，
++    /// 避免未使用警告。
++    struct KugouTrack {
++        let hash: String
++        let albumAudioId: String
++        let albumId: String
++        let mixSongID: String?
++        let qualityHashes: [String: String]
++        let name: String
++        let artists: String
++        let album: String
++        let coverURL: URL?
++        let durationSeconds: Double
++        let fee: Int
++
++        var identityKey: String {
++            if !hash.isEmpty { return "hash:\(hash.lowercased())" }
++            if !albumAudioId.isEmpty { return "audio:\(albumAudioId)" }
++            return "meta:\(name.lowercased())|\(artists.lowercased())|\(album.lowercased())|\(Int(durationSeconds))"
++        }
++
++        func toDTO() -> ExtraPlatformTrack {
++            let artistNames = artists.split(separator: "/")
++                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
++                .filter { !$0.isEmpty }
++            return ExtraPlatformTrack(
++                platform: .kugou,
++                providerTrackID: hash.isEmpty ? albumAudioId : hash,
++                name: name,
++                artistNames: artistNames.isEmpty ? (artists.isEmpty ? [] : [artists]) : artistNames,
++                albumName: album,
++                albumCoverURL: coverURL?.absoluteString,
++                durationMS: Int(durationSeconds * 1000),
++                fee: fee)
++        }
++    }
++
++    /// 酷狗官方排行榜总览项（3.1 `KugouTopInfo` 同款）。
++    private struct KugouTopInfo {
++        let id: Int
++        let name: String
++        let coverURL: URL?
++    }
++
++    /// 酷狗档位（3.1 `ProviderAudioQuality` 同款 case 顺序；`allCases`
++    /// 的顺序就是档位高低顺序，取流回落依赖它）。
++    private enum KugouQuality: String, CaseIterable {
++        case standard
++        case higher
++        case exhigh
++        case lossless
++        case hires
++
++        /// 网易云档位名 → 酷狗档位（见文件头映射表）。
++        init(level: String?) {
++            switch level?.lowercased() {
++            case "standard": self = .standard
++            case "higher": self = .higher
++            case "lossless": self = .lossless
++            case "hires": self = .hires
++            default: self = .exhigh
++            }
++        }
++
++        /// v5/url 的 wire quality（3.1 `playbackParameters` 同款）。
++        var wireQuality: String {
++            switch self {
++            case .standard: return "128"
++            case .higher, .exhigh: return "320"
++            case .lossless: return "flac"
++            case .hires: return "high"
++            }
++        }
++    }
++
++    private struct SongURLResult {
++        let url: String
++        let quality: KugouQuality?
++    }
++
++    // MARK: - KugouAPIProtocol（11 个方法，INTERFACE.md §3.3）
++
++    /// 当前登录账号的歌单（自建 + 收藏）。未登录返回 []。
++    func userPlaylists() async throws -> [ExtraPlatformPlaylist] {
++        let auth = KugouMusicAuth.shared
++        guard auth.isLoggedIn else { return [] }
++        let dataBody: [String: Any] = [
++            "total_ver": 979,
++            "type": 2,
++            "page": 1,
++            "pagesize": 200,
++            "userid": Int(auth.userId) ?? 0,
++            "token": auth.token,
++        ]
++        let response = try await gatewayRequest(
++            "/v7/get_all_list",
++            method: "POST",
++            params: [
++                "total_ver": "979",
++                "type": "2",
++                "page": "1",
++                "pagesize": "200",
++                "userid": auth.userId,
++                "token": auth.token,
++            ],
++            data: dataBody,
++            headers: ["x-router": "cloudlist.service.kugou.com"]
++        )
++        let json = response.json
++        let code = Self.deepInt(json, names: ["error_code", "errcode", "code"])
++        let status = Self.deepInt(json, names: ["status"])
++        guard code == 0 || code == 200, status != 0 else { throw KugouRequestError.unknown("酷狗歌单读取失败，请检查登录凭证后重试") }
++        let raw = Self.deepArrays(json, names: ["lists", "list", "info", "data", "listinfo", "collection_list", "playlist"])
++        var seen = Set<String>()
++        return raw.compactMap { item -> ExtraPlatformPlaylist? in
++            guard let dto = Self.mapPlaylistDTO(item), seen.insert(dto.providerPlaylistID).inserted else { return nil }
++            return dto
++        }
++    }
++
++    /// 酷狗手机版首页的歌曲推荐卡片（3.1 `SongCard` 的子集）。
++    private enum SongCard: Int {
++        case forYou = 1, classics = 2, hot = 3, hiddenGems = 4, vip = 6
++    }
++
++    /// 首页歌曲卡片：hot 近期热播 / forYou 专属好歌 / hiddenGems 小众宝藏。
++    /// 未登录也能返回，登录后“专属好歌”按账号推荐。
++    func cardSongs(_ card: KugouHomeCard, limit: Int) async throws -> [ExtraPlatformTrack] {
++        let songCard: SongCard
++        switch card {
++        case .hot: songCard = .hot
++        case .forYou: songCard = .forYou
++        case .hiddenGems: songCard = .hiddenGems
++        }
++        let auth = KugouMusicAuth.shared
++        let clientTime = Int(Date().timeIntervalSince1970 * 1000)
++        let fakem = "60f7ebf1f812edbac3c63a7310001701760f"
++        let response = try await upstreamRequest(
++            "/singlecardrec.service/v1/single_card_recommend",
++            method: "POST",
++            params: ["card_id": "\(songCard.rawValue)", "fakem": fakem, "area_code": "1", "platform": "ios"],
++            data: [
++                "appid": Int(upstreamAppID) ?? 1005, "clientver": Int(upstreamClientVersion) ?? 20489,
++                "platform": "android", "clienttime": clientTime, "userid": Int(auth.userId) ?? 0,
++                "key": upstreamParamsKey("\(clientTime)"), "fakem": fakem, "area_code": 1, "mid": auth.mid,
++                "uuid": "-", "client_playlist": [], "u_info": "a0c35cd40af564444b5584c2754dedec",
++            ]
++        )
++        guard let data = response.json["data"] as? [String: Any],
++              let rows = data["song_list"] as? [[String: Any]] else {
++            throw KugouRequestError.decoding("酷狗推荐卡片数据格式异常")
++        }
++        return Self.uniqueSongs(rows.compactMap(Self.mapCompleteTrack), limit: limit).map { $0.toDTO() }
++    }
++
++    /// 新歌速递（酷狗手机版首页同名模块）。协议固定第一页。
++    func newSongs(limit: Int) async throws -> [ExtraPlatformTrack] {
++        let response = try await upstreamRequest(
++            "/musicadservice/container/v1/newsong_publish",
++            method: "POST",
++            data: ["rank_id": 21608, "userid": Int(KugouMusicAuth.shared.userId) ?? 0,
++                   "page": 1, "pagesize": min(max(limit, 1), 30), "tags": []]
++        )
++        guard let rows = response.json["data"] as? [[String: Any]] else {
++            throw KugouRequestError.decoding("酷狗新歌速递数据格式异常")
++        }
++        return Self.uniqueSongs(rows.compactMap(Self.mapCompleteTrack), limit: limit).map { $0.toDTO() }
++    }
++
++    private static func uniqueSongs(_ songs: [KugouTrack], limit: Int) -> [KugouTrack] {
++        var seen = Set<String>()
++        return Array(songs.filter { seen.insert($0.identityKey).inserted }.prefix(max(limit, 1)))
++    }
++
++    /// 酷狗官方歌单广场（移动站点 JSON 兜底）。主通道是酷狗推荐接口。
++    func recommendPlaylists(limit: Int) async throws -> [ExtraPlatformPlaylist] {
++        if let upstream = try? await upstreamRecommendPlaylists(limit: limit), !upstream.isEmpty {
++            return upstream
++        }
++        if let playlists = try? await officialWebPlaylists(limit: limit), !playlists.isEmpty {
++            return playlists
++        }
++        guard let url = URL(string: "https://m.kugou.com/plist/index?json=true&page=1") else {
++            throw KugouRequestError.unknown("酷狗歌单广场地址无效")
++        }
++        let json = try await getJSON(url, ua: Self.browserUA)
++        let rows = (((json["plist"] as? [String: Any])?["list"] as? [String: Any])?["info"] as? [[String: Any]]) ?? []
++        return rows.prefix(limit).compactMap { item in
++            let id = Self.int(item["specialid"] ?? item["id"])
++            guard id > 0 else { return nil }
++            let name = Self.string(item["specialname"] ?? item["name"] ?? item["title"])
++            guard !name.isEmpty else { return nil }
++            let cover = Self.normalizeURL(Self.string(item["imgurl"] ?? item["pic"] ?? item["cover"])
++                .replacingOccurrences(of: "{size}", with: "720")
++            )
++            return ExtraPlatformPlaylist(
++                platform: .kugou,
++                providerPlaylistID: String(id),
++                name: name,
++                coverURL: cover.isEmpty ? nil : cover,
++                playCount: Self.int(item["playcount"] ?? item["play_count"] ?? item["total_play_count"]),
++                trackCount: Self.int(item["songcount"] ?? item["song_count"]),
++                creatorNickname: nil,
++                copywriter: nil)
++        }
++    }
++
++    private func upstreamRecommendPlaylists(limit: Int) async throws -> [ExtraPlatformPlaylist] {
++        let auth = KugouMusicAuth.shared
++        let clientTime = Int(Date().timeIntervalSince1970)
++        let specialRecommend: [String: Any] = [
++            "withtag": 1,
++            "withsong": 1,
++            "sort": 1,
++            "ugc": 1,
++            "is_selected": 0,
++            "withrecommend": 1,
++            "area_code": 1,
++            "categoryid": 0,
++        ]
++        let response = try await upstreamRequest(
++            "/v2/special_recommend",
++            method: "POST",
++            data: [
++                "appid": upstreamAppID,
++                "mid": auth.mid,
++                "clientver": upstreamClientVersion,
++                "platform": "android",
++                "clienttime": clientTime,
++                "userid": Int(auth.userId) ?? 0,
++                "module_id": 1,
++                "page": 1,
++                "pagesize": min(max(limit, 1), 30),
++                "key": upstreamParamsKey("\(clientTime)"),
++                "special_recommend": specialRecommend,
++                "req_multi": 1,
++                "retrun_min": 5,
++                "return_special_falg": 1,
++            ],
++            headers: ["x-router": "specialrec.service.kugou.com"]
++        )
++        let rows = Self.deepArrays(
++            response.json,
++            names: ["special_recommend", "playlists", "playlist", "list", "info", "data"]
++        )
++        var seen = Set<String>()
++        return rows.compactMap { item -> ExtraPlatformPlaylist? in
++            guard let dto = Self.mapPlaylistDTO(item), seen.insert(dto.providerPlaylistID).inserted else { return nil }
++            return dto
++        }.prefix(max(limit, 1)).map { $0 }
++    }
++
++    private func officialWebPlaylists(limit: Int, page: String = "https://www.kugou.com/yy/html/special.html") async throws -> [ExtraPlatformPlaylist] {
++        guard let url = URL(string: page) else {
++            throw KugouRequestError.unknown("酷狗官网歌单广场地址无效")
++        }
++        let html = try await getString(url, ua: Self.browserUA)
++        let pattern = #"<li class="s_(\d+)"[\s\S]*?<a[^>]+title="([^"]+)" href="https://www\.kugou\.com/songlist/(gcid_[^/]+)/"[\s\S]*?_src="([^"]+)""#
++        var seen = Set<String>()
++        let rows = Self.regexMatches(pattern, in: html).compactMap { groups -> ExtraPlatformPlaylist? in
++            guard groups.count >= 5 else { return nil }
++            let id = Int(groups[1]) ?? 0
++            guard id > 0, seen.insert(groups[1]).inserted else { return nil }
++            let cover = Self.normalizeURL(groups[4].replacingOccurrences(of: "{size}", with: "720"))
++            return ExtraPlatformPlaylist(
++                platform: .kugou,
++                providerPlaylistID: String(id),
++                name: Self.clean(Self.htmlDecode(groups[2])),
++                coverURL: cover.isEmpty ? nil : cover,
++                playCount: 0,
++                trackCount: 0,
++                creatorNickname: nil,
++                copywriter: nil)
++        }
++        return Array(rows.prefix(limit))
++    }
++
++    /// 酷狗排行榜。榜单预览曲（前 3 名）是逐榜单现取的：每榜 1 次
++    /// `upstreamRankSongs(limit: 3)`；取不到时该榜预览为空，不影响整单返回。
++    func topLists(limit: Int) async throws -> [ExtraPlatformTopList] {
++        let lists: [KugouTopInfo]
++        if let upstream = try? await upstreamTopLists(limit: limit), !upstream.isEmpty {
++            lists = upstream
++        } else if let web = try? await officialWebTopLists(limit: limit), !web.isEmpty {
++            lists = web
++        } else {
++            guard let url = URL(string: "https://m.kugou.com/rank/list?json=true") else {
++                throw KugouRequestError.unknown("酷狗排行榜地址无效")
++            }
++            let json = try await getJSON(url, ua: Self.browserUA)
++            guard let rank = json["rank"] as? [String: Any],
++                  let rows = rank["list"] as? [[String: Any]] else {
++                throw KugouRequestError.decoding("酷狗排行榜数据格式异常")
++            }
++            lists = rows.prefix(limit).compactMap { item in
++                let id = Self.int(item["rankid"] ?? item["id"])
++                guard id > 0 else { return nil }
++                let name = Self.string(item["rankname"] ?? item["name"])
++                guard !name.isEmpty else { return nil }
++                let cover = Self.normalizeURL(Self.string(item["album_img_9"] ?? item["img_9"] ?? item["imgurl"])
++                    .replacingOccurrences(of: "{size}", with: "720")
++                )
++                return KugouTopInfo(id: id, name: name, coverURL: URL(string: cover))
++            }
++        }
++        var out: [ExtraPlatformTopList] = []
++        for item in lists {
++            let previewSongs = (try? await upstreamRankSongs(rankID: item.id, limit: 3)) ?? []
++            out.append(ExtraPlatformTopList(
++                platform: .kugou,
++                providerListID: String(item.id),
++                name: item.name,
++                coverURL: item.coverURL?.absoluteString,
++                previewTracks: previewSongs.map {
++                    ExtraPlatformTopList.Preview(first: $0.name, second: $0.artists)
++                }))
++        }
++        return out
++    }
++
++    private func upstreamTopLists(limit: Int) async throws -> [KugouTopInfo] {
++        let response = try await upstreamRequest(
++            "/ocean/v6/rank/list",
++            params: [
++                "plat": "2",
++                "withsong": "1",
++                "parentid": "0",
++            ]
++        )
++        let rows = Self.deepArrays(response.json, names: ["rank", "list", "ranklist", "data", "info"])
++        var seen = Set<Int>()
++        return rows.compactMap { item in
++            let id = Self.int(item["rankid"] ?? item["rank_id"] ?? item["id"])
++            let name = Self.clean(Self.string(item["rankname"] ?? item["rank_name"] ?? item["name"] ?? item["title"]))
++            guard id > 0, !name.isEmpty, seen.insert(id).inserted else { return nil }
++            let cover = Self.normalizeURL(
++                Self.string(item["imgurl"] ?? item["img_url"] ?? item["img_9"] ?? item["album_img_9"] ?? item["cover"])
++                    .replacingOccurrences(of: "{size}", with: "720")
++            )
++            return KugouTopInfo(
++                id: id,
++                name: name,
++                coverURL: URL(string: cover)
++            )
++        }.prefix(max(limit, 1)).map { $0 }
++    }
++
++    private func officialWebTopLists(limit: Int) async throws -> [KugouTopInfo] {
++        guard let url = URL(string: "https://www.kugou.com/yy/html/rank.html") else {
++            throw KugouRequestError.unknown("酷狗官网排行榜地址无效")
++        }
++        let html = try await getString(url, ua: Self.browserUA)
++        let pattern = #"<a title="([^"]+)"[^>]*href="https://www\.kugou\.com/yy/rank/home/1-(\d+)\.html\?from=rank"[\s\S]*?background-image:url\(([^\)]+)\)"#
++        var seen = Set<Int>()
++        let rows = Self.regexMatches(pattern, in: html).compactMap { groups -> KugouTopInfo? in
++            guard groups.count >= 4 else { return nil }
++            let id = Int(groups[2]) ?? 0
++            guard id > 0, seen.insert(id).inserted else { return nil }
++            let cover = Self.normalizeURL(groups[3].trimmingCharacters(in: .whitespacesAndNewlines))
++            return KugouTopInfo(
++                id: id,
++                name: Self.clean(Self.htmlDecode(groups[1])),
++                coverURL: URL(string: cover)
++            )
++        }
++        return Array(rows.prefix(limit))
++    }
++
++    /// 榜单歌曲（只给 `topLists` 的预览曲用，取前 `limit` 首）。
++    /// KMR 端点常把单次响应截到约 20 行，这里按页取够为止。
++    private func upstreamRankSongs(rankID: Int, limit: Int) async throws -> [KugouTrack] {
++        let target = max(limit, 1)
++        let pageSize = min(max(target, 1), 100)
++        var songs: [KugouTrack] = []
++        var seen = Set<String>()
++        var page = 1
++        var fetched = 0
++        var expected = 0
++
++        while true {
++            let response = try await upstreamRequest(
++                "/openapi/kmr/v2/rank/audio",
++                method: "POST",
++                data: [
++                    "show_portrait_mv": 1,
++                    "show_type_total": 1,
++                    "filter_original_remarks": 1,
++                    "area_code": 1,
++                    "pagesize": pageSize,
++                    "rank_cid": 0,
++                    "type": 1,
++                    "page": page,
++                    "rank_id": rankID,
++                ],
++                headers: ["kg-tid": "369"]
++            )
++            let rows = Self.deepArrays(
++                response.json,
++                names: ["songs", "songlist", "list", "info", "data", "audio"]
++            )
++            expected = max(expected, Self.int(response.json["total"] ?? (response.json["data"] as? [String: Any])?["total"]))
++            if rows.isEmpty {
++                guard expected <= fetched else { throw KugouRequestError.decoding("酷狗排行榜歌曲未完整返回，请重试") }
++                break
++            }
++            let batch = rows.compactMap(Self.mapCompleteTrack)
++            guard !batch.isEmpty else { throw KugouRequestError.decoding("酷狗排行榜歌曲格式异常") }
++
++            let before = songs.count
++            for song in batch where seen.insert(song.identityKey).inserted {
++                songs.append(song)
++                if songs.count >= target { return Array(songs.prefix(target)) }
++            }
++            // Some server-side chart variants repeat page one when they do not
++            // support pagination. Stop instead of issuing identical requests.
++            if songs.count == before { throw KugouRequestError.decoding("酷狗排行榜分页重复，请重试") }
++            fetched += rows.count
++            if expected > 0 && fetched >= expected { break }
++            page += 1
++        }
++
++        return Array(songs.prefix(target))
++    }
++
++    /// 歌单内歌曲。`playlistID` 是原生歌单编号字符串（router 从
++    /// `playlistOrigins` 反查出来的 `providerPlaylistID`）。
++    ///
++    /// 3.1 的 `playlistSongs(playlist:)` 靠 `ProviderPlaylist` 的
++    /// ownerID / isSubscribed / globalCollectionID 区分“自己的云端歌单”
++    /// 与“收藏的公开合集”；DTO 里没有这些字段，所以这里按顺序都试一遍：
++    /// 公开歌单页 → 自己的云端歌单（需登录）→ special 页合集。
++    func playlistTracks(playlistID: String) async throws -> [ExtraPlatformTrack] {
++        guard let listID = Int(playlistID), listID > 0 else {
++            throw KugouRequestError.unknown("酷狗歌单编号无效")
++        }
++        if listID >= 1000,
++           let songs = try? await officialWebPlaylistSongs(listID: listID),
++           !songs.isEmpty {
++            return songs.map { $0.toDTO() }
++        }
++        if let rows = try? await cloudPlaylistRows(listID: listID), !rows.isEmpty {
++            return rows.compactMap(Self.mapCloudPlaylistTrack).map { $0.toDTO() }
++        }
++        if let globalID = try? await collectionGlobalID(listID: listID), !globalID.isEmpty {
++            return try await publicPlaylistSongs(globalID: globalID).map { $0.toDTO() }
++        }
++        return []
++    }
++
++    private func officialWebPlaylistSongs(listID: Int) async throws -> [KugouTrack] {
++        guard let url = URL(string: "https://www.kugou.com/yy/special/single/\(listID).html") else {
++            throw KugouRequestError.unknown("酷狗官网歌单歌曲地址无效")
++        }
++        let html = try await getString(url, ua: Self.browserUA)
++        guard let rows = Self.javascriptArray(named: "data", in: html) else {
++            throw KugouRequestError.decoding("酷狗官网歌单歌曲格式异常")
++        }
++        let songs = rows.compactMap(Self.mapCompleteTrack)
++        return songs
++    }
++
++    /// 自己的云端歌单原始行（按位置排序）。未登录返回 []。
++    private func cloudPlaylistRows(listID: Int) async throws -> [[String: Any]] {
++        let auth = playlistIdentity
++        guard !auth.userId.isEmpty, !auth.token.isEmpty else { return [] }
++        let pid = "\(listID)"
++        var all: [[String: Any]] = []
++        var page = 1
++        let pageSize = 200
++        var seenPages = Set<Data>()
++        repeat {
++            let body: [String: Any] = [
++                "listid": pid,
++                "page": page,
++                "pagesize": pageSize,
++                "area_code": 1,
++                "show_relate_goods": 0,
++                "allplatform": 1,
++                "show_cover": 1,
++                "type": 0,
++                "userid": Int(auth.userId) ?? 0,
++                "token": auth.token,
++            ]
++            let json = try await cloudlistRequest("/v4/get_list_all_file", params: ["listid": pid, "page": "\(page)", "pagesize": "200"], data: body)
++            try Self.validatePlaylistMutation(json)
++            let pageTracks = Self.deepArrays(json, names: ["songs", "songlist", "list", "info", "files", "data"])
++            if pageTracks.isEmpty { break }
++            let fingerprint = try JSONSerialization.data(withJSONObject: pageTracks, options: [.sortedKeys])
++            guard seenPages.insert(fingerprint).inserted else { throw KugouRequestError.decoding("酷狗歌单分页重复，请重试") }
++            all.append(contentsOf: pageTracks)
++            if pageTracks.count < pageSize { break }
++            page += 1
++        } while true
++        return all
++            .sorted { (Self.int($0["fsort"] ?? $0["sort"] ?? $0["position"]) ) < (Self.int($1["fsort"] ?? $1["sort"] ?? $1["position"])) }
++    }
++
++    /// 收藏的公开合集：先从 special 页取 `global_collection_id`，再拉全量歌曲。
++    private func collectionGlobalID(listID: Int) async throws -> String {
++        guard let url = URL(string: "https://www.kugou.com/yy/special/single/\(listID).html") else {
++            throw KugouRequestError.unknown("酷狗官网歌单地址无效")
++        }
++        let html = try await getString(url, ua: Self.browserUA)
++        let info = Self.javascriptJSON(named: "specialInfo", in: html, opening: "{", closing: "}") as? [String: Any]
++        return Self.string(info?["global_collection_id"])
++    }
++
++    private func publicPlaylistSongs(globalID: String) async throws -> [KugouTrack] {
++        let pageSize = 200
++        var rows: [[String: Any]] = []
++        var seenPages = Set<Data>()
++        while true {
++            let response = try await upstreamRequest("/pubsongs/v2/get_other_list_file_nofilt", params: [
++                "global_collection_id": globalID, "begin_idx": String(rows.count),
++                "pagesize": String(pageSize), "area_code": "1", "plat": "1", "type": "1",
++                "mode": "1", "personal_switch": "1", "extend_fields": "abtags,hot_cmt,popularization"
++            ])
++            try Self.validatePlaylistMutation(response.json)
++            guard let data = response.json["data"] as? [String: Any],
++                  let page = data["songs"] as? [[String: Any]] else {
++                throw KugouRequestError.decoding("酷狗公开歌单歌曲格式异常")
++            }
++            let total = Self.int(data["count"])
++            if page.isEmpty {
++                guard total <= rows.count else { throw KugouRequestError.decoding("酷狗歌单歌曲未完整返回，请重试") }
++                break
++            }
++            let fingerprint = try JSONSerialization.data(withJSONObject: page, options: [.sortedKeys])
++            guard seenPages.insert(fingerprint).inserted else { throw KugouRequestError.decoding("酷狗歌单分页重复，请重试") }
++            rows.append(contentsOf: page)
++            if total > 0 ? rows.count >= total : page.count < pageSize { break }
++        }
++        return rows.compactMap(Self.mapCloudPlaylistTrack)
++    }
++
++    /// 酷狗自有移动端搜索接口：搜索结果携带 hash、专辑和封面，可直接复用酷狗播放地址解析。
++    /// 优先使用 KuGouMusicApi 的 v2/search/song，现有综合搜索和网页接口作为兜底。
++    /// `offset` 是 3.1 没有的新参数：三档接口都不支持 offset，这里多取
++    /// `offset + limit` 条再丢掉前 `offset` 条。
++    func searchSongs(keyword: String, limit: Int, offset: Int) async throws -> [ExtraPlatformTrack] {
++        let target = max(offset, 0) + max(limit, 1)
++        let drop = max(offset, 0)
++        if let upstream = try? await upstreamSearchSongs(keyword: keyword, limit: target), !upstream.isEmpty {
++            return Array(upstream.dropFirst(min(drop, upstream.count))).map { $0.toDTO() }
++        }
++        if let complete = try? await searchSongsComplete(keyword: keyword, limit: target), !complete.isEmpty {
++            return Array(complete.dropFirst(min(drop, complete.count))).map { $0.toDTO() }
++        }
++
++        var components = URLComponents(string: "https://songsearch.kugou.com/song_search_v2")!
++        components.queryItems = [
++            URLQueryItem(name: "keyword", value: keyword),
++            URLQueryItem(name: "page", value: "1"),
++            URLQueryItem(name: "pagesize", value: "\(min(target, 100))"),
++        ]
++        guard let url = components.url else {
++            throw KugouRequestError.unknown("酷狗搜索地址无效")
++        }
++        let json = try await getJSON(url, ua: Self.browserUA)
++        let raw = Self.deepArrays(json, names: ["info", "songs", "song", "list", "data"])
++        let songs = raw.compactMap(Self.mapTrack)
++        return Array(songs.dropFirst(min(drop, songs.count))).map { $0.toDTO() }
++    }
++
++    private func upstreamSearchSongs(keyword: String, limit: Int) async throws -> [KugouTrack] {
++        let pageSize = min(max(limit, 1), 30)
++        // The upstream endpoint commonly returns 15 rows even when pagesize is 30.
++        // Keep paging in that case so artist pages do not stop at the first 15 songs.
++        let pageCount = max(1, min(40, Int(ceil(Double(max(limit, 1)) / 15.0)) + 2))
++        var result: [KugouTrack] = []
++        var seen = Set<String>()
++        for page in 1...pageCount {
++            let response = try await upstreamRequest(
++                "/v2/search/song",
++                params: [
++                    "privilegefilter": "0",
++                    "area_code": "1",
++                    "dopicfull": "1",
++                    "iscorrection": "1",
++                    "keyword": keyword,
++                    "nocollect": "0",
++                    "page": "\(page)",
++                    "pagesize": "\(pageSize)",
++                    "platform": "AndroidFilter",
++                ],
++                headers: ["x-router": "complexsearch.kugou.com"]
++            )
++            let rows = Self.deepArrays(
++                response.json,
++                names: ["lists", "info", "songs", "song", "list", "data"]
++            )
++            let batch = rows.compactMap(Self.mapCompleteTrack)
++            if batch.isEmpty { break }
++            let before = result.count
++            for song in batch where seen.insert(song.identityKey).inserted {
++                result.append(song)
++                if result.count >= limit { return Array(result.prefix(limit)) }
++            }
++            if result.count == before { break }
++        }
++        return result
++    }
++
++    /// 酷狗 iOS 综合搜索接口。该接口返回的结果比旧网页接口完整，
++    /// 同时携带歌曲 hash、专辑、歌手、封面和权限字段。
++    private func searchSongsComplete(keyword: String, limit: Int) async throws -> [KugouTrack] {
++        var result: [KugouTrack] = []
++        var seen = Set<String>()
++        let pageSize = min(max(limit, 1), 50)
++        // 综合搜索接口经常固定只返回 15 条，即使 pagesize 请求更大；
++        // 不要用 songs.count < pageSize 判断分页结束，否则歌手页永远只得到首屏。
++        let pages = max(1, min(30, Int(ceil(Double(min(max(limit, 1), 300)) / 15.0)) + 2))
++        for page in 1...pages {
++            let songs = try await searchSongsCompletePage(keyword: keyword, page: page, pageSize: pageSize)
++            guard !songs.isEmpty else { break }
++            let before = result.count
++            for song in songs where seen.insert(song.identityKey).inserted {
++                result.append(song)
++                if result.count >= limit { return result }
++            }
++            if result.count == before { break }
++        }
++        return result
++    }
++
++    private func searchSongsCompletePage(keyword: String, page: Int, pageSize: Int) async throws -> [KugouTrack] {
++        let auth = KugouMusicAuth.shared
++        auth.prepareDevice()
++        let clientTime = "\(Int(Date().timeIntervalSince1970))"
++        let userID = auth.isLoggedIn ? auth.userId : "0"
++        let token = auth.isLoggedIn ? auth.token : ""
++        let mid = auth.mid
++        let dfid = auth.dfid
++        let uuid = auth.guid.isEmpty ? mid : auth.guid
++        var params: [String: String] = [
++            "ab_tag": "1",
++            "ability": "57343",
++            "albumhide": "1",
++            "apiver": "22",
++            "appid": "1000",
++            "area_code": "1",
++            "clienttime": clientTime,
++            "clientver": "20549",
++            "com_user_type": "0",
++            "cursor": "\(max(page, 1))",
++            "dfid": dfid,
++            "is_gpay": "0",
++            "iscorrection": "1",
++            "keyword": keyword,
++            "mid": mid,
++            "mode_ability": "0",
++            "nocollect": "0",
++            "osversion": "16.0",
++            "platform": "IOSFilter",
++            "recver": "2",
++            "req_ai": "1",
++            "search_ability": "31",
++            "search_source": "手动输入",
++            "sec_aggre": "1",
++            "sec_aggre_bitmap": "22",
++            "style_type": "3",
++            "tag": "em",
++            "token": token,
++            "userid": userID,
++            "uuid": uuid,
++        ]
++        params["signature"] = Self.searchSignature(params)
++
++        var components = URLComponents(string: "https://gateway.kugou.com/complexsearch/v3/search/mixed")!
++        components.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
++        guard let url = components.url else { throw KugouRequestError.unknown("酷狗综合搜索地址无效") }
++        let headers = [
++            "KG-RF": "D4407D2505656C0FDC1621BA6FA3FEB5",
++            "KG-FAKE": "359933394",
++            "KG-FAKE-TYPE": "29,1",
++            "KG-RC": "1",
++            "UNI-UserAgent": "iOS16.0-Phone-1009-0-WiFi",
++            "Accept": "*/*",
++            "Accept-Language": "zh-Hans-CN;q=1",
++        ]
++        let json = try await getJSON(url, ua: "IPhone-20549-Search#183534257/723988397/625045823/284854956-SearchGeneralInfoWithKeyWordV8", headers: headers)
++        guard let data = json["data"] as? [String: Any],
++              let groups = data["lists"] as? [[String: Any]],
++              let songGroup = groups.first(where: {
++                  let type = Self.string($0["type"]).lowercased()
++                  return type == "song" || type == "songs"
++              }),
++              let rows = songGroup["lists"] as? [[String: Any]] else {
++            return []
++        }
++        return rows.prefix(min(max(pageSize, 1), 100)).compactMap(Self.mapCompleteTrack)
++    }
++
++    /// 取播放直链。`providerTrackID` 是酷狗 hash（DTO 里就是它）。
++    /// 取不到返回 nil（不要抛错，router 会把它包成 code: -1 的 `SongURLData`）；
++    /// 只有任务取消会抛错。档位映射见文件头。
++    ///
++    /// 简化（相对 3.1 的 `songURL(song:)`）：router 只传 hash，没有
++    /// albumAudioId / albumId / 各档位 hash，旧 hash 失效时无法像 3.1 那样
++    /// 按歌名 + 歌手 + 时长重新搜索刷新——返回 nil，由调用方重新加载歌单 / 搜索。
++    func songURL(providerTrackID: String, quality: String?) async throws -> String? {
++        let hash = providerTrackID.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !hash.isEmpty else { return nil }
++        let requested = KugouQuality(level: quality)
++        let hashes = Self.qualityHashCandidates(primary: hash, qualityHashes: nil, quality: requested)
++        do {
++            var refusal: Error?
++            return try await resolveSongURLWithQualityFallback(
++                hashes: hashes, albumAudioId: nil, albumId: nil,
++                quality: requested, refusal: &refusal)?.url
++        } catch is CancellationError {
++            throw CancellationError()
++        } catch {
++            return nil
++        }
++    }
++
++    /// 取歌词（纯文本 LRC，无翻译 / 逐字）。`providerTrackID` 是酷狗 hash；
++    /// 取不到返回 nil。3.1 的歌名关键词兜底需要歌名 + 歌手，这里只有 hash，
++    /// 所以没有关键词兜底。
++    func lyric(providerTrackID: String) async throws -> String? {
++        let hash = providerTrackID.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !hash.isEmpty else { return nil }
++        let text = await lyric(hash: hash, duration: 0, albumAudioID: nil)
++        return text.isEmpty ? nil : text
++    }
++
++    private func lyric(hash: String, duration: TimeInterval, albumAudioID: String? = nil, keyword: String = "") async -> String {
++        guard !hash.isEmpty || !keyword.isEmpty || albumAudioID?.isEmpty == false else { return "" }
++        for path in ["/v1/search", "/search"] {
++            var search = URLComponents(string: "https://lyrics.kugou.com\(path)")!
++            search.queryItems = [
++                URLQueryItem(name: "ver", value: "1"),
++                URLQueryItem(name: "man", value: "no"),
++                URLQueryItem(name: "client", value: "android"),
++                URLQueryItem(name: "appid", value: upstreamAppID),
++                URLQueryItem(name: "clientver", value: upstreamClientVersion),
++                URLQueryItem(name: "hash", value: hash.uppercased()),
++                URLQueryItem(name: "album_audio_id", value: albumAudioID ?? "0"),
++                URLQueryItem(name: "keyword", value: keyword),
++                URLQueryItem(name: "duration", value: "\(Int(duration * 1000))"),
++                URLQueryItem(name: "lrctxt", value: "1"),
++            ]
++            guard let json = try? await getJSON(search.url!, ua: androidUA) else { continue }
++            let candidates = (json["candidates"] as? [[String: Any]]) ??
++                ((json["data"] as? [String: Any])?["candidates"] as? [[String: Any]]) ?? []
++            for candidate in candidates.prefix(5) {
++                guard let id = candidate["id"], let key = candidate["accesskey"] else { continue }
++                var download = URLComponents(string: "https://lyrics.kugou.com/download")!
++                download.queryItems = [
++                    URLQueryItem(name: "ver", value: "1"),
++                    URLQueryItem(name: "client", value: "android"),
++                    URLQueryItem(name: "id", value: "\(id)"),
++                    URLQueryItem(name: "accesskey", value: "\(key)"),
++                    URLQueryItem(name: "fmt", value: "lrc"),
++                    URLQueryItem(name: "charset", value: "utf8"),
++                ]
++                guard let result = try? await getJSON(download.url!, ua: androidUA),
++                      let content = result["content"] as? String,
++                      let data = Data(base64Encoded: content, options: .ignoreUnknownCharacters),
++                      let text = String(data: data, encoding: .utf8),
++                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
++                return text
++            }
++        }
++        return ""
++    }
++
++    /// 供 store 刷新头像 / 昵称用（3.1 `refreshedProfile(credentials:)` 同款，
++    /// 不抛错；取不到返回 `(nil, nil)`）。注意返回元组的 label 是
++    /// `avatarURL`（B2 协议写法），不是 3.1 的 `avatar`。
++    func refreshedProfile(credentials: [String: String]) async -> (nickname: String?, avatarURL: String?) {
++        guard let id = credentials["userid"], let uid = Int(id), uid > 0,
++              let token = credentials["token"], !token.isEmpty else { return (nil, nil) }
++        let now = Int(Date().timeIntervalSince1970)
++        guard let encrypted = try? JSONSerialization.data(withJSONObject: ["token": token, "clienttime": now]),
++              let key = Self.rsaEncryptRaw(encrypted, publicKeyBase64: rsaPublicKeyBase64),
++              let result = try? await gatewayRequest("/v3/get_my_info", method: "POST",
++                  params: ["plat": "1", "userid": id, "token": token],
++                  data: ["visit_time": now, "usertype": 1, "p": key.kgHexString.uppercased(), "userid": uid],
++                  headers: ["x-router": "usercenter.kugou.com"]),
++              Self.int(result.json["status"]) == 1, let data = result.json["data"] as? [String: Any]
++        else { return (nil, nil) }
++        let owner = Self.string(data["userid"] ?? data["user_id"])
++        guard owner.isEmpty || owner == id else { return (nil, nil) }
++        let nickname = Self.string(data["nickname"] ?? data["nick_name"] ?? data["nick"])
++        let avatar = Self.normalizeURL(Self.string(data["pic"] ?? data["avatar"] ?? data["headpic"]))
++        return (nickname.isEmpty ? nil : nickname, avatar.isEmpty ? nil : avatar)
++    }
++
++    /// 供 store 刷新 VIP 徽章用：返回徽章文案（"" 表示非会员）。
++    /// 3.1 返回的是 `MusicMembership` 枚举（0.4.0 里没有该类型），这里把
++    /// `MusicMembership.kugou` 的解析逻辑内联成 String：
++    /// 超级VIP / 豪华VIP / VIP会员 / ""（非会员或无法识别）。
++    /// 网络失败时抛错（调用方保留旧徽章）；响应无法解析时返回 ""。
++    func vipBadge(credentials: [String: String]) async throws -> String {
++        let mid = credentials["KUGOU_API_MID"] ?? credentials["mid"] ?? "-"
++        let dfid = credentials["dfid"] ?? credentials["DFID"] ?? "-"
++        // Build from this saved account only, without swapping the active
++        // playback session or including another account's cookie.
++        var params: [String: String] = [
++            "appid": appid, "clientver": clientver, "clienttime": "\(Int(Date().timeIntervalSince1970))",
++            "mid": mid, "dfid": dfid, "uuid": "-", "busi_type": "concept",
++            "product_type": "svip", "opt_product_types": "dvip,qvip",
++            "userid": credentials["userid"] ?? credentials["user_id"] ?? "", "token": credentials["token"] ?? ""
++        ]
++        params["signature"] = androidSignature(params: params, data: "")
++        let result = try await request("/v1/get_union_vip", baseURL: "https://kugouvip.kugou.com", method: "GET", params: params, body: nil,
++                                       headers: ["User-Agent": androidUA, "mid": mid, "dfid": dfid])
++        return Self.kugouVipBadge(in: result.json)
++    }
++
++    /// 3.1 `MusicMembership.kugou` 的解析逻辑（内联版）。
++    private static func kugouVipBadge(in response: [String: Any], now: Date = Date()) -> String {
++        guard int(response["status"]) == 1,
++              let data = response["data"] as? [String: Any],
++              let type = (data["vip_type"] as? NSNumber)?.intValue ?? (data["vip_type"] as? String).flatMap(Int.init)
++        else { return "" }
++        if type == 0 { return "" }
++        if let end = vipExpiry(data["expire_time"] ?? data["vip_end_time"]), end <= now { return "" }
++        if let name = data["vip_name"] as? String {
++            if name == "超级VIP" { return "超级VIP" }
++            if name == "豪华VIP" { return "豪华VIP" }
++        }
++        // get_union_vip's 6 means super VIP; the product code `svip` on
++        // KuGou's purchase pages instead names the deluxe subscription.
++        switch type {
++        case 6: return "超级VIP"
++        case 11: return "豪华VIP"
++        default: return "VIP会员"
++        }
++    }
++
++    private static func vipExpiry(_ value: Any?) -> Date? {
++        if let number = value as? NSNumber { return vipTimestamp(number.doubleValue) }
++        guard let text = value as? String else { return nil }
++        if text.count != 8, let number = Double(text) { return vipTimestamp(number) }
++        let formatter = DateFormatter()
++        formatter.locale = Locale(identifier: "en_US_POSIX")
++        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
++        for format in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd", "yyyyMMdd"] {
++            formatter.dateFormat = format
++            if let date = formatter.date(from: text) { return date }
++        }
++        return nil
++    }
++
++    private static func vipTimestamp(_ number: Double) -> Date {
++        Date(timeIntervalSince1970: number > 100_000_000_000 ? number / 1000 : number)
++    }
++
++    // MARK: - 取流
++
++    private func resolveSongURLWithQualityFallback(hashes: [String], albumAudioId: String?, albumId: String?, quality: KugouQuality, refusal: inout Error?) async throws -> SongURLResult? {
++        let ranks = KugouQuality.allCases
++        let requestedRank = ranks.firstIndex(of: quality) ?? 0
++        let candidates: [KugouQuality] = [.hires, .lossless, .exhigh, .standard].filter {
++            (ranks.firstIndex(of: $0) ?? 0) <= requestedRank
++        }
++        var best: SongURLResult?
++        for candidate in candidates {
++            guard let result = try await resolveSongURL(hashes: hashes, albumAudioId: albumAudioId, albumId: albumId, quality: candidate, refusal: &refusal) else { continue }
++            let rank = result.quality.flatMap { ranks.firstIndex(of: $0) } ?? -1
++            let previous = best?.quality.flatMap { ranks.firstIndex(of: $0) } ?? -1
++            if best == nil || rank > previous { best = result }
++            if rank >= (ranks.firstIndex(of: candidate) ?? 0) { return best }
++        }
++        return best
++    }
++
++    private func resolveSongURL(hashes: [String], albumAudioId: String?, albumId: String?, quality: KugouQuality, refusal: inout Error?) async throws -> SongURLResult? {
++        let auth = KugouMusicAuth.shared
++        let vipTypes = Self.vipTypeCandidates(auth.vipType)
++        let ranks = KugouQuality.allCases
++        let requestedRank = ranks.firstIndex(of: quality) ?? 0
++        var best: SongURLResult?
++        func consider(_ result: SongURLResult) -> Bool {
++            let rank = result.quality.flatMap { ranks.firstIndex(of: $0) } ?? -1
++            let previous = best?.quality.flatMap { ranks.firstIndex(of: $0) } ?? -1
++            if best == nil || rank > previous { best = result }
++            return rank >= requestedRank
++        }
++        for hash in hashes {
++            do {
++                let latest = try await upstreamSongURLOnce(hash: hash, albumAudioId: albumAudioId, albumId: albumId, quality: quality)
++                if let url = latest.url, !url.isEmpty {
++                    if consider(SongURLResult(url: url, quality: latest.quality)) { return best }
++                } else if let reason = latest.refusal {
++                    // The signed-in gateway knows the account; its answer explains the refusal best.
++                    refusal = reason
++                }
++            } catch is CancellationError { throw CancellationError() }
++            catch { refusal = refusal ?? error }
++            for vipType in vipTypes {
++                try Task.checkCancellation()
++                guard let result = try? await songURLOnce(hash: hash, albumAudioId: albumAudioId, albumId: albumId, vipType: vipType) else {
++                    continue
++                }
++                if let url = result.url, !url.isEmpty {
++                    if consider(SongURLResult(url: url, quality: result.quality)) { return best }
++                }
++            }
++            try Task.checkCancellation()
++            guard let web = try? await songURLWebOnce(hash: hash, albumAudioId: albumAudioId, albumId: albumId) else { continue }
++            if let url = web.url, !url.isEmpty {
++                if consider(SongURLResult(url: url, quality: web.quality)) { return best }
++            }
++        }
++        return best
++    }
++
++    private static func playbackURL(in response: [String: Any]) -> String {
++        let file = response["data"] as? [String: Any] ?? response
++        for key in ["play_url", "url", "src", "play_backup_url", "backup_url"] {
++            let values = (file[key] as? [String]) ?? [string(file[key])]
++            for value in values {
++                guard let url = URL(string: value),
++                      ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { continue }
++                return value
++            }
++        }
++        return ""
++    }
++
++    /// Read the returned file's encoding, never the requested preference: the
++    /// tracker may return a lower quality for this recording or account.
++    private static func playbackQuality(in response: [String: Any]) -> KugouQuality? {
++        let file = response["data"] as? [String: Any] ?? response
++        let format = string(file["extName"] ?? file["extname"] ?? file["format"] ?? file["audio_format"] ?? file["type"]).lowercased()
++        let rate = double(file["bitRate"] ?? file["bitrate"] ?? file["bit_rate"])
++        let bitrate = bitrateBPS(rate)
++        let sampleRate = double(file["sampleRate"] ?? file["sample_rate"] ?? file["samplerate"])
++        let bitDepth = int(file["bitDepth"] ?? file["bit_depth"] ?? file["bitdepth"])
++        let reported = string(file["quality"] ?? file["audio_quality"]).lowercased()
++        if isLosslessCodec(format) {
++            let tier = losslessTier(sampleRate: sampleRate, bitDepth: bitDepth)
++            return KugouQuality(rawValue: tier)
++        }
++        if isLossyCodec(format) || (bitrate ?? .infinity) <= 320_000 {
++            let fallback: KugouQuality?
++            switch reported {
++            case "128", "standard": fallback = .standard
++            case "320", "exhigh": fallback = .exhigh
++            default: fallback = nil
++            }
++            return lossyTier(bitrate: bitrate, fallback: fallback)
++        }
++        switch reported {
++        case "128", "standard": return .standard
++        case "320", "exhigh": return .exhigh
++        case "flac", "lossless", "sq": return .lossless
++        default: return nil
++        }
++    }
++
++    // MARK: 音质判定纯函数（3.1 `AudioQualityCheck` 的纯函数部分内联；
++    // 需要联网 / 读本地文件的 `localTier` / `localLevel` 未移植，
++    // 取流链只用得上下面这几个）
++
++    private static func bitrateBPS(_ value: Double) -> Double? {
++        guard value.isFinite, value > 0 else { return nil }
++        return value < 1000 ? value * 1000 : value
++    }
++
++    private static func lossyTier(bitrate: Double?, fallback: KugouQuality? = nil) -> KugouQuality? {
++        if let bitrate {
++            if bitrate <= 128_000 { return .standard }
++            if bitrate <= 192_000 { return .higher }
++            return .exhigh
++        }
++        if let fallback, [.standard, .higher, .exhigh].contains(fallback) { return fallback }
++        return nil
++    }
++
++    private static func isLosslessCodec(_ codec: String) -> Bool {
++        ["flac", "alac", "wav", "wave", "pcm", "lpcm", "ape"].contains(codec.lowercased())
++    }
++
++    private static func isLossyCodec(_ codec: String) -> Bool {
++        ["aac", "mp4a", "he-aac", "mp3", "mpeg", "opus", "vorbis", "ogg"].contains(codec.lowercased())
++    }
++
++    private static func losslessTier(sampleRate: Double, bitDepth: Int) -> String {
++        // Match the existing Coda FLAC distinction above CD-class resolution.
++        sampleRate > 48_000 || bitDepth > 16 ? "hires" : "lossless"
++    }
++
++    private static func flacTier(header: Data) -> KugouQuality? {
++        let bytes = Array(header.prefix(42))
++        guard bytes.count == 42, bytes.prefix(4).elementsEqual("fLaC".utf8),
++              bytes[4] & 0x7f == 0, bytes[5] == 0, bytes[6] == 0, bytes[7] == 34 else { return nil }
++        let info = bytes[18..<26].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
++        let sampleRate = info >> 44
++        let bitDepth = ((info >> 36) & 31) + 1
++        guard sampleRate > 0 else { return nil }
++        return KugouQuality(rawValue: losslessTier(sampleRate: Double(sampleRate), bitDepth: Int(bitDepth)))
++    }
++
++    private static func remoteTier(url address: String, session: URLSession, bitrate: Double? = nil) async -> KugouQuality? {
++        guard let url = URL(string: address), ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
++              url.host != nil else { return nil }
++        var request = URLRequest(url: url, timeoutInterval: 5)
++        request.setValue("bytes=0-41", forHTTPHeaderField: "Range")
++        guard let (bytes, response) = try? await session.bytes(for: request),
++              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return nil }
++        var header = Data()
++        do {
++            for try await byte in bytes {
++                header.append(byte)
++                if header.count == 42 { break }
++            }
++        } catch { return nil }
++        return tier(header: header, mimeType: http.mimeType, bitrate: bitrate)
++    }
++
++    /// Tier from the first bytes of a stream (at least 42 for FLAC), e.g. a
++    /// Range probe that already fetched them.
++    private static func tier(header: Data, mimeType: String?, bitrate: Double? = nil) -> KugouQuality? {
++        if let tier = flacTier(header: header) { return tier }
++        let type = mimeType?.lowercased()
++        let mp3 = type == "audio/mpeg" && header.starts(with: "ID3".utf8)
++        let adts = type == "audio/aac" && header.count >= 2 && header[0] == 0xff && header[1] & 0xf6 == 0xf0
++        return mp3 || adts ? (lossyTier(bitrate: bitrate) ?? .standard) : nil
++    }
++
++    private func verifiedPlaybackQuality(url: String, reported: KugouQuality?, bitrate: Double? = nil,
++                                         probeUnknown: Bool = false) async -> KugouQuality? {
++        guard reported.map({ [.lossless, .hires].contains($0) }) ?? probeUnknown else { return reported }
++        let verified = await Self.remoteTier(url: url, session: session, bitrate: bitrate)
++        return verified ?? reported
++    }
++
++    /// KuGouMusicApi 使用的 song_url 请求：v5/url + signKey，不依赖网页播放地址。
++    private func upstreamSongURLOnce(
++        hash: String,
++        albumAudioId: String?,
++        albumId: String?,
++        quality requestedQuality: KugouQuality
++    ) async throws -> (url: String?, quality: KugouQuality?, refusal: Error?) {
++        let auth = KugouMusicAuth.shared
++        auth.prepareDevice()
++        let credentials = auth.exportedCredentials
++        let profiles = credentials["token"]?.isEmpty == false ? ["3116", "1005"] : ["1005"]
++        var fallback: (url: String?, quality: KugouQuality?, refusal: Error?)?
++        let ranks = KugouQuality.allCases
++        var refusal: Error?
++        for profile in profiles {
++            try Task.checkCancellation()
++            let params = Self.playbackParameters(hash: hash, albumAudioId: albumAudioId, albumId: albumId,
++                quality: requestedQuality, credentials: credentials, timestamp: Int(Date().timeIntervalSince1970), clientAppID: profile)
++            let response: RawResponse
++            do { response = try await request(
++                "/v5/url", baseURL: gateway, method: "GET", params: params, body: nil,
++                headers: ["x-router": "trackercdn.kugou.com", "User-Agent": androidUA,
++                          "mid": params["mid"] ?? "-", "dfid": params["dfid"] ?? "-",
++                          "clienttime": params["clienttime"] ?? "", "kg-rc": "1", "kg-thash": "5d816a0"]
++            ) } catch {
++                refusal = refusal ?? error
++                continue
++            }
++            let raw = Self.playbackURL(in: response.json)
++            guard !raw.isEmpty else {
++                // The first profile carries the signed-in client identity.
++                if !(refusal is KugouPlaybackError) {
++                    refusal = KugouPlaybackError.from(response.json, signedIn: credentials["token"]?.isEmpty == false)
++                }
++                continue
++            }
++            let file = response.json["data"] as? [String: Any] ?? response.json
++            let rawRate = Self.double(file["bitRate"] ?? file["bitrate"] ?? file["bit_rate"])
++            let direct = Self.bitrateBPS(rawRate)
++            let reported = Self.playbackQuality(in: response.json)
++            let served = await verifiedPlaybackQuality(url: raw, reported: reported, bitrate: direct,
++                                                       probeUnknown: [.lossless, .hires].contains(requestedQuality))
++            let candidate = (url: Optional(raw), quality: served, refusal: Error?.none)
++            let rank = served.flatMap { ranks.firstIndex(of: $0) } ?? -1
++            if rank >= (ranks.firstIndex(of: requestedQuality) ?? 0) { return candidate }
++            let previousRank = fallback?.quality.flatMap { ranks.firstIndex(of: $0) } ?? -1
++            if fallback == nil || rank > previousRank { fallback = candidate }
++        }
++        return fallback ?? (nil, nil, refusal)
++    }
++
++    private static func playbackParameters(hash: String, albumAudioId: String?, albumId: String?, quality: KugouQuality,
++                                   credentials: [String: String], timestamp: Int, clientAppID: String? = nil) -> [String: String] {
++        let userID = (credentials["userid"] ?? credentials["user_id"] ?? "").filter(\.isNumber)
++        let token = credentials["token"] ?? ""
++        let mid = credentials["KUGOU_API_MID"] ?? credentials["mid"] ?? "-"
++        let fileHash = hash.lowercased()
++        // QR login uses the concept client. Its token must keep that client
++        // identity for paid recordings; a standard-client request returns 20018.
++        let concept = clientAppID.map { $0 == "3116" } ?? (!userID.isEmpty && !token.isEmpty)
++        let playbackAppID = concept ? "3116" : "1005"
++        let keySalt = concept ? "185672dd44712f60bb1736df5a377e82" : "57ae12eb6890223e355ccfcb74edf70d"
++
++        var params: [String: String] = [
++            "mid": mid, "dfid": credentials["dfid"] ?? credentials["DFID"] ?? "-",
++            "uuid": "-", "clienttime": String(timestamp),
++        ]
++        if !userID.isEmpty && !token.isEmpty {
++            params["userid"] = userID
++            params["token"] = token
++        }
++        params["appid"] = playbackAppID
++        params["album_id"] = albumId ?? "0"
++        params["area_code"] = "1"
++        params["hash"] = fileHash
++        params["ssa_flag"] = "is_fromtrack"
++        params["version"] = "11430"
++        params["quality"] = quality.wireQuality
++        params["IsFreePart"] = "0"
++        params["behavior"] = "play"
++        params["pid"] = concept ? "411" : "2"
++        params["pidversion"] = "3001"
++        params["cmd"] = "26"
++        params["page_id"] = concept ? "967177915" : "151369488"
++        params["ppage_id"] = concept ? "356753938,823673182,967485191" : "463467626,350369493,788954147"
++        params["cdnBackup"] = "1"
++        params["module"] = ""
++        params["clientver"] = "11430"
++        params["key"] = "\(fileHash)\(keySalt)\(playbackAppID)\(mid)\(userID.isEmpty ? "0" : userID)".kgMD5Hex
++        params["album_audio_id"] = albumAudioId.flatMap { Int64($0) }.map(String.init) ?? "0"
++
++        // The reference's `notSign` is not `notSignature`: v5 needs both
++        // the per-file key and the Android request signature.
++        let salt = concept ? "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA" : "OIlwieks28dk2k092lksi2UIkp"
++        let signingText = params.keys.sorted().map { "\($0)=\(params[$0] ?? "")" }.joined()
++        params["signature"] = "\(salt)\(signingText)\(salt)".kgMD5Hex
++        return params
++    }
++
++    /// 网页播放通道。部分帐号登录态在移动端 tracker 返回 20006 时，网页接口仍会返回授权后的播放地址。
++    private func songURLWebOnce(hash: String, albumAudioId: String?, albumId: String?) async throws -> (url: String?, status: Int, code: Int, quality: KugouQuality?) {
++        let auth = KugouMusicAuth.shared
++        var components = URLComponents(string: "https://wwwapi.kugou.com/yy/index.php")!
++        var params: [String: String] = [
++            "r": "play/getdata",
++            "hash": hash.uppercased(),
++            "appid": "1014",
++            "platid": "4",
++            "mid": auth.mid,
++            "dfid": auth.dfid,
++            "userid": auth.userId.isEmpty ? "0" : auth.userId,
++            "token": auth.token,
++        ]
++        if let albumId, !albumId.isEmpty { params["album_id"] = albumId }
++        if let albumAudioId, !albumAudioId.isEmpty { params["album_audio_id"] = albumAudioId }
++        components.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
++        var request = URLRequest(url: components.url!)
++        request.setValue(Self.browserUA, forHTTPHeaderField: "User-Agent")
++        request.setValue("https://www.kugou.com/", forHTTPHeaderField: "Referer")
++        request.setValue(auth.cookieHeader, forHTTPHeaderField: "Cookie")
++        let (data, response) = try await session.data(for: request)
++        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return (nil, 0, -1, nil) }
++        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
++        let status = Self.deepInt(json, names: ["status", "result"])
++        let code = Self.deepInt(json, names: ["error_code", "errcode", "code"])
++        let raw = Self.playbackURL(in: json)
++        let quality = raw.isEmpty ? nil : await verifiedPlaybackQuality(url: raw, reported: Self.playbackQuality(in: json))
++        return (raw.isEmpty ? nil : raw, status, code, quality)
++    }
++
++    private func songURLOnce(hash: String, albumAudioId: String?, albumId: String?, vipType: Int) async throws -> (url: String?, status: Int, code: Int, quality: KugouQuality?) {
++        let auth = KugouMusicAuth.shared
++        let h = hash.uppercased()
++        var comps = URLComponents(string: "https://trackercdn.kugou.com/i/v2/")!
++        var params: [String: String] = [
++            "cmd": "26",
++            "hash": h,
++            "behavior": "play",
++            "appid": appid,
++            "pid": "2",
++            "mid": auth.mid,
++            "userid": auth.userId.isEmpty ? "0" : auth.userId,
++            "version": clientver,
++            "vipType": "\(vipType)",
++            "token": auth.token.isEmpty ? "0" : auth.token,
++            "key": "\(h)\(playSalt)\(appid)\(auth.mid)\(auth.userId.isEmpty ? "0" : auth.userId)".kgMD5Hex,
++        ]
++        if let albumAudioId, !albumAudioId.isEmpty { params["album_audio_id"] = albumAudioId }
++        if let albumId, !albumId.isEmpty { params["album_id"] = albumId }
++        comps.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
++        var request = URLRequest(url: comps.url!)
++        request.setValue(androidUA, forHTTPHeaderField: "User-Agent")
++        request.setValue(auth.cookieHeader, forHTTPHeaderField: "Cookie")
++        let (data, response) = try await session.data(for: request)
++        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return (nil, 0, -1, nil) }
++        var text = String(data: data, encoding: .utf8) ?? ""
++        text = text.replacingOccurrences(of: "<!--KG_TAG_RES_START-->", with: "").replacingOccurrences(of: "<!--KG_TAG_RES_END-->", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
++        guard let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return (nil, 0, -2, nil) }
++        let status = Self.deepInt(json, names: ["status"])
++        let code = Self.deepInt(json, names: ["error_code", "errcode", "code"])
++        let raw = Self.playbackURL(in: json)
++        let quality = raw.isEmpty ? nil : await verifiedPlaybackQuality(url: raw, reported: Self.playbackQuality(in: json))
++        return (raw.isEmpty ? nil : raw, status, code, quality)
++    }
++
++    // MARK: - 请求基础设施
++
++    private struct PlaylistIdentity {
++        let userId: String
++        let token: String
++        let mid: String
++        let dfid: String
++        var cookieHeader: String { "userid=\(userId); token=\(token); KUGOU_API_MID=\(mid); dfid=\(dfid)" }
++    }
++
++    private var playlistIdentity: PlaylistIdentity {
++        let credentials = KugouMusicAuth.shared.exportedCredentials
++        return PlaylistIdentity(userId: credentials["userid"] ?? "", token: credentials["token"] ?? "",
++            mid: credentials["KUGOU_API_MID"] ?? credentials["mid"] ?? "-",
++            dfid: credentials["dfid"] ?? credentials["DFID"] ?? "-")
++    }
++
++    private enum SignType { case android, web }
++    private struct RawResponse { let json: [String: Any]; let rawData: Data }
++
++    private func cloudlistRequest(_ path: String, params: [String: String], data: [String: Any]) async throws -> [String: Any] {
++        let body = try JSONSerialization.data(withJSONObject: data)
++        return try await playlistRequest(path, params: params, dataRaw: body).json
++    }
++
++    // Account writes and device registration must use the token issuer's 3116 identity.
++    // The signature includes the exact bytes sent, including base64 registration bodies.
++    private func playlistRequest(_ path: String, baseURL: String? = nil, params: [String: String],
++                                 dataRaw: Data, headers: [String: String] = [:]) async throws -> RawResponse {
++        let auth = playlistIdentity
++        var final = ["appid": appid, "clientver": clientver, "uuid": "-",
++                     "clienttime": "\(Int(Date().timeIntervalSince1970))", "mid": auth.mid, "dfid": auth.dfid,
++                     "userid": auth.userId, "token": auth.token]
++        params.forEach { final[$0.key] = $0.value }
++        final["signature"] = androidSignature(params: final, data: String(decoding: dataRaw, as: UTF8.self))
++        var requestHeaders = ["User-Agent": androidUA, "x-router": "cloudlist.service.kugou.com",
++            "kg-rc": "1", "kg-thash": "5d816a0", "kg-rec": "1", "kg-rf": "B9EDA08A64250DEFFBCADDEE00F8F25F",
++            "dfid": auth.dfid, "mid": auth.mid, "clienttime": final["clienttime"] ?? "",
++            "Content-Type": "application/json", "Cookie": auth.cookieHeader]
++        headers.forEach { requestHeaders[$0.key] = $0.value }
++        return try await request(path, baseURL: baseURL ?? gateway, method: "POST", params: final, body: dataRaw, headers: requestHeaders)
++    }
++
++    private func gatewayRequest(_ path: String, baseURL: String? = nil, method: String = "GET", signType: SignType = .android, params: [String: String] = [:], data: [String: Any]? = nil, dataRaw: Data? = nil, headers: [String: String] = [:], responseAsData: Bool = false) async throws -> RawResponse {
++        var final = baseParams()
++        params.forEach { final[$0.key] = $0.value }
++        let body = try data.map { try JSONSerialization.data(withJSONObject: $0) } ?? dataRaw
++        let bodyString = body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
++        final["signature"] = signType == .web ? webSignature(params: final) : androidSignature(params: final, data: bodyString)
++        var requestHeaders = [
++            "User-Agent": androidUA,
++            "kg-rc": "1",
++            "kg-thash": "5d816a0",
++            "kg-rec": "1",
++            "kg-rf": "B9EDA08A64250DEFFBCADDEE00F8F25F",
++            "dfid": KugouMusicAuth.shared.dfid,
++            "mid": KugouMusicAuth.shared.mid,
++            "clienttime": final["clienttime"] ?? "",
++        ]
++        if !KugouMusicAuth.shared.cookieHeader.isEmpty { requestHeaders["Cookie"] = KugouMusicAuth.shared.cookieHeader }
++        headers.forEach { requestHeaders[$0.key] = $0.value }
++        let response = try await request(path, baseURL: baseURL ?? gateway, method: method, params: final, body: body, headers: requestHeaders)
++        if responseAsData { return response }
++        return response
++    }
++
++    /// KuGouMusicApi 的标准版请求封装。它与应用原先的 3116/11440
++    /// 请求保持分开，避免不同客户端配置互相覆盖。
++    private func upstreamRequest(
++        _ path: String,
++        method: String = "GET",
++        params: [String: String] = [:],
++        data: [String: Any]? = nil,
++        headers: [String: String] = [:],
++        anonymous: Bool = false
++    ) async throws -> RawResponse {
++        let body = try data.map { try JSONSerialization.data(withJSONObject: $0) }
++        var final = upstreamBaseParams()
++        // 公开数据不带登录信息：部分接口一见 token 就会校验登录状态并拒绝。
++        if anonymous { final["token"] = nil; final["userid"] = nil }
++        params.forEach { final[$0.key] = $0.value }
++        let bodyString = body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
++        final["signature"] = upstreamAndroidSignature(params: final, data: bodyString)
++        var requestHeaders = upstreamHeaders(extra: headers)
++        if anonymous { requestHeaders["Cookie"] = nil }
++        if body != nil, requestHeaders["Content-Type"] == nil {
++            requestHeaders["Content-Type"] = "application/json"
++        }
++
++        return try await request(
++            path,
++            baseURL: gateway,
++            method: method,
++            params: final,
++            body: body,
++            headers: requestHeaders
++        )
++    }
++
++    private func upstreamBaseParams() -> [String: String] {
++        let auth = KugouMusicAuth.shared
++        var params: [String: String] = [
++            "dfid": auth.dfid,
++            "mid": auth.mid,
++            "uuid": "-",
++            "appid": upstreamAppID,
++            "clientver": upstreamClientVersion,
++            "clienttime": "\(Int(Date().timeIntervalSince1970))",
++        ]
++        if auth.isLoggedIn {
++            params["token"] = auth.token
++            params["userid"] = auth.userId
++        }
++        return params
++    }
++
++    private func upstreamParamsKey(_ value: String) -> String {
++        "\(upstreamAppID)\(upstreamSignSalt)\(upstreamClientVersion)\(value)".kgMD5Hex
++    }
++
++    private func upstreamHeaders(extra: [String: String] = [:]) -> [String: String] {
++        let auth = KugouMusicAuth.shared
++        var headers: [String: String] = [
++            "User-Agent": androidUA,
++            "kg-rc": "1",
++            "kg-thash": "5d816a0",
++            "kg-rec": "1",
++            "kg-rf": "B9EDA08A64250DEFFBCADDEE00F8F25F",
++            "dfid": auth.dfid,
++            "mid": auth.mid,
++        ]
++        if !auth.cookieHeader.isEmpty {
++            headers["Cookie"] = auth.cookieHeader
++        }
++        extra.forEach { headers[$0.key] = $0.value }
++        return headers
++    }
++
++    private func request(_ path: String, baseURL: String, method: String, params: [String: String], body: Data?, headers: [String: String]) async throws -> RawResponse {
++        guard var comps = URLComponents(string: baseURL + path) else { throw KugouRequestError.network }
++        comps.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
++        guard let url = comps.url else { throw KugouRequestError.network }
++        var request = URLRequest(url: url)
++        request.httpMethod = method
++        headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
++        request.httpBody = body
++        let (data, response) = try await session.data(for: request)
++        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { throw KugouRequestError.network }
++        let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
++        return RawResponse(json: json, rawData: data)
++    }
++
++    private func baseParams() -> [String: String] {
++        let auth = KugouMusicAuth.shared
++        var p = [
++            "dfid": auth.dfid,
++            "mid": auth.mid,
++            "uuid": "-",
++            "appid": appid,
++            "clientver": clientver,
++            "clienttime": "\(Int(Date().timeIntervalSince1970))",
++        ]
++        if auth.isLoggedIn {
++            p["token"] = auth.token
++            p["userid"] = auth.userId
++        }
++        return p
++    }
++
++    private func androidSignature(params: [String: String], data: String) -> String {
++        let body = params.keys.sorted().map { "\($0)=\(params[$0] ?? "")" }.joined()
++        return "\(androidSignKey)\(body)\(data)\(androidSignKey)".kgMD5Hex
++    }
++
++    private func upstreamAndroidSignature(params: [String: String], data: String) -> String {
++        let body = params.keys.sorted().map { "\($0)=\(params[$0] ?? "")" }.joined()
++        return "\(upstreamSignSalt)\(body)\(data)\(upstreamSignSalt)".kgMD5Hex
++    }
++
++    private func webSignature(params: [String: String]) -> String {
++        let body = params.keys.sorted().map { "\($0)=\(params[$0] ?? "")" }.joined()
++        return "\(webSignKey)\(body)\(webSignKey)".kgMD5Hex
++    }
++
++    private func getJSON(_ url: URL, ua: String) async throws -> [String: Any] {
++        try await getJSON(url, ua: ua, headers: [:])
++    }
++
++    private func getJSON(_ url: URL, ua: String, headers: [String: String]) async throws -> [String: Any] {
++        var request = URLRequest(url: url)
++        request.setValue(ua, forHTTPHeaderField: "User-Agent")
++        headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
++        let (data, response) = try await session.data(for: request)
++        guard (response as? HTTPURLResponse)?.statusCode == 200,
++              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw KugouRequestError.network }
++        return obj
++    }
++
++    private func getString(_ url: URL, ua: String) async throws -> String {
++        var request = URLRequest(url: url)
++        request.setValue(ua, forHTTPHeaderField: "User-Agent")
++        request.setValue("https://www.kugou.com/", forHTTPHeaderField: "Referer")
++        let (data, response) = try await session.data(for: request)
++        guard (response as? HTTPURLResponse)?.statusCode == 200,
++              let text = String(data: data, encoding: .utf8) else { throw KugouRequestError.network }
++        return text
++    }
++
++    private static func searchSignature(_ params: [String: String]) -> String {
++        let body = params
++            .filter { $0.key != "signature" }
++            .keys
++            .sorted()
++            .map { "\($0)=\(params[$0] ?? "")" }
++            .joined()
++        return "y9tjae~n)k)vn[8\(body)y9tjae~n)k)vn[8".kgMD5Hex
++    }
++
++    private static func javascriptArray(named name: String, in html: String) -> [[String: Any]]? {
++        javascriptJSON(named: name, in: html, opening: "[", closing: "]") as? [[String: Any]]
++    }
++
++    private static func javascriptJSON(named name: String, in html: String, opening: Character, closing: Character) -> Any? {
++        let pattern = "\\b" + NSRegularExpression.escapedPattern(for: name) + "\\s*=\\s*" + NSRegularExpression.escapedPattern(for: String(opening))
++        guard let startRange = html.range(of: pattern, options: .regularExpression),
++              let openIndex = html[startRange.lowerBound..<startRange.upperBound].lastIndex(of: opening) else { return nil }
++        var depth = 0
++        var inString = false
++        var escaped = false
++        var endIndex: String.Index?
++        var index = openIndex
++        while index < html.endIndex {
++            let char = html[index]
++            if inString {
++                if escaped {
++                    escaped = false
++                } else if char == "\\" {
++                    escaped = true
++                } else if char == "\"" {
++                    inString = false
++                }
++            } else if char == "\"" {
++                inString = true
++            } else if char == opening {
++                depth += 1
++            } else if char == closing {
++                depth -= 1
++                if depth == 0 {
++                    endIndex = html.index(after: index)
++                    break
++                }
++            }
++            index = html.index(after: index)
++        }
++        guard let endIndex else { return nil }
++        let jsonText = String(html[openIndex..<endIndex])
++        guard let data = jsonText.data(using: .utf8) else { return nil }
++        return try? JSONSerialization.jsonObject(with: data)
++    }
++
++    private static func regexMatches(_ pattern: String, in text: String) -> [[String]] {
++        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return [] }
++        let nsrange = NSRange(text.startIndex..<text.endIndex, in: text)
++        return regex.matches(in: text, options: [], range: nsrange).map { match in
++            (0..<match.numberOfRanges).map { index in
++                guard let range = Range(match.range(at: index), in: text) else { return "" }
++                return String(text[range])
++            }
++        }
++    }
++
++    private static func normalizeURL(_ value: String) -> String {
++        var result = value.replacingOccurrences(of: "{size}", with: "1000")
++        if result.hasPrefix("//") { result = "https:" + result }
++        else if result.hasPrefix("http://") { result = "https://" + String(result.dropFirst("http://".count)) }
++        if result.contains("kugou.com/") || result.contains("kgimg.com/") {
++            result = result.replacingOccurrences(
++                of: #"/(?:100|120|150|200|240|300|400|480|720)/"#,
++                with: "/1000/",
++                options: .regularExpression
++            )
++        }
++        return result
++    }
++
++    private static func htmlDecode(_ value: String) -> String {
++        value
++            .replacingOccurrences(of: "&#34;", with: "\"")
++            .replacingOccurrences(of: "&quot;", with: "\"")
++            .replacingOccurrences(of: "&#39;", with: "'")
++            .replacingOccurrences(of: "&amp;", with: "&")
++            .replacingOccurrences(of: "&lt;", with: "<")
++            .replacingOccurrences(of: "&gt;", with: ">")
++            .replacingOccurrences(of: "&nbsp;", with: " ")
++    }
++
++    // Protocol reference: MakcRe/KuGouMusicApi module/playlist_{add,tracks_add,del}.js.
++    private static func validatePlaylistMutation(_ json: [String: Any]) throws {
++        let code = int(json["error_code"] ?? json["errcode"] ?? json["code"])
++        guard int(json["status"]) == 1, code == 0 || code == 200 else {
++            let message = string(json["error_msg"] ?? json["err_msg"] ?? json["msg"] ?? json["message"])
++            throw KugouRequestError.unknown(message.isEmpty ? "酷狗歌单操作失败（\(code)）" : message)
++        }
++    }
++
++    private static func rsaEncryptRaw(_ data: Data, publicKeyBase64: String) -> Data? {
++        guard data.count <= 128, let keyData = Data(base64Encoded: publicKeyBase64),
++              let key = SecKeyCreateWithData(keyData as CFData, [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeyClass: kSecAttrKeyClassPublic] as CFDictionary, nil) else { return nil }
++        var padded = data; padded.append(Data(count: 128 - data.count))
++        return SecKeyCreateEncryptedData(key, .rsaEncryptionRaw, padded as CFData, nil) as Data?
++    }
++
++    // MARK: - 映射（原始 JSON → 本文件中间模型 / DTO）
++
++    private static func mapCloudPlaylistTrack(_ raw: [String: Any]) -> KugouTrack? {
++        var normalized = raw
++        func firstText(_ values: Any?...) -> String? {
++            values.map { clean(string($0)) }.first { !$0.isEmpty }
++        }
++        normalized["filename"] = firstText(raw["filename"], raw["FileName"], raw["name"])
++        normalized["songname"] = firstText(raw["songname"], raw["song_name"], raw["SongName"], raw["OriSongName"])
++        let singers = raw["singerinfo"] as? [[String: Any]] ?? raw["authors"] as? [[String: Any]] ?? []
++        let artistNames = singers.compactMap { firstText($0["name"], $0["author_name"], $0["singername"]) }
++        normalized["singername"] = firstText(
++            raw["singername"], raw["SingerName"], raw["singer_name"], raw["author_name"],
++            raw["artist"], artistNames.joined(separator: " / ")
++        )
++        let albumInfo = raw["albuminfo"] as? [String: Any] ?? [:]
++        normalized["album_name"] = firstText(raw["album_name"], raw["AlbumName"], raw["albumname"], albumInfo["name"], raw["album"])
++        return mapCompleteTrack(normalized)
++    }
++
++    private static func mapCompleteTrack(_ raw: [String: Any]) -> KugouTrack? {
++        var normalized = raw
++        let audio = raw["audio_info"] as? [String: Any] ?? [:]
++        let album = raw["album_info"] as? [String: Any] ?? [:]
++        if normalized["singername"] == nil,
++           let authors = raw["authors"] as? [[String: Any]] {
++            let names = authors.compactMap { author -> String? in
++                let name = string(author["author_name"] ?? author["name"])
++                return name.isEmpty ? nil : name
++            }
++            if !names.isEmpty { normalized["singername"] = names.joined(separator: " / ") }
++        }
++        normalized["songname"] = raw["SongName"] ?? raw["OriSongName"] ?? raw["songname"] ?? raw["FileName"]
++        normalized["filename"] = raw["FileName"] ?? raw["SongName"] ?? raw["filename"]
++        normalized["singername"] = raw["SingerName"] ?? raw["singername"] ?? normalized["singername"]
++        normalized["album_name"] = raw["AlbumName"] ?? raw["album_name"] ?? album["album_name"]
++        normalized["hash"] = raw["FileHash"] ?? raw["Hash"] ?? raw["hash"] ?? audio["hash_128"]
++        normalized["album_audio_id"] = raw["AlbumAudioID"] ?? raw["MixSongID"] ?? raw["album_audio_id"] ?? raw["albumAudioId"]
++        normalized["mixsongid"] = raw["MixSongID"] ?? raw["mixsongid"] ?? raw["mix_song_id"]
++        normalized["audio_id"] = raw["audio_id"] ?? raw["Audioid"] ?? raw["audioid"] ?? raw["encrypt_id"]
++        normalized["album_id"] = raw["AlbumID"] ?? raw["album_id"]
++        normalized["duration"] = raw["Duration"] ?? raw["duration"] ?? raw["timeLen"] ?? raw["timelength"]
++        normalized["album_sizable_cover"] = raw["Image"] ?? raw["ImageUrl"] ?? raw["AlbumImg"] ?? raw["album_sizable_cover"] ?? album["sizable_cover"]
++        normalized["pay_type"] = raw["PayType"] ?? raw["Privilege"] ?? raw["pay_type"]
++        normalized["feetype"] = raw["FeeType"] ?? raw["feetype"]
++        normalized["privilege"] = raw["Privilege"] ?? raw["privilege"]
++        normalized["pay_type_320"] = raw["PayType320"] ?? raw["pay_type_320"]
++        normalized["pay_type_sq"] = raw["PayTypeSQ"] ?? raw["pay_type_sq"]
++        return mapTrack(normalized)
++    }
++
++    /// 原始歌单 JSON → `ExtraPlatformPlaylist` DTO。
++    /// 创建者 / 简介是尽力而为：酷狗接口不总给这两个字段，缺失时为 nil
++    ///（3.1 的 `mapPlaylist` 同样不填创建者昵称）。
++    private static func mapPlaylistDTO(_ raw: [String: Any]) -> ExtraPlatformPlaylist? {
++        let id = int(raw["listid"] ?? raw["id"] ?? raw["global_collection_id"] ?? raw["specialid"])
++        guard id > 0 else { return nil }
++        let name = string(raw["name"] ?? raw["listname"] ?? raw["list_name"] ?? raw["specialname"] ?? raw["title"])
++        let cover = normalizeURL(string(raw["pic"] ?? raw["img"] ?? raw["cover"] ?? raw["sizable_cover"] ?? raw["list_pic"]))
++        let count = int(raw["count"] ?? raw["song_count"] ?? raw["total"] ?? raw["file_count"] ?? raw["songcount"])
++        let plays = int(raw["playcount"] ?? raw["play_count"] ?? raw["total_play_count"])
++        let creator = string(raw["username"] ?? raw["nickname"] ?? raw["creator"] ?? raw["user_name"] ?? raw["create_username"])
++        let copywriter = string(raw["intro"] ?? raw["remark"] ?? raw["desc"])
++        return ExtraPlatformPlaylist(
++            platform: .kugou,
++            providerPlaylistID: String(id),
++            name: name.isEmpty ? "酷狗歌单" : name,
++            coverURL: cover.isEmpty ? nil : cover,
++            playCount: plays,
++            trackCount: count,
++            creatorNickname: creator.isEmpty ? nil : creator,
++            copywriter: copywriter.isEmpty ? nil : copywriter)
++    }
++
++    private static func mapTrack(_ raw: [String: Any]) -> KugouTrack? {
++        let trans = raw["trans_param"] as? [String: Any] ?? raw["transParam"] as? [String: Any] ?? [:]
++        let qualityHashes = qualityHashes(raw: raw, trans: trans)
++        let hash = string(raw["hash"] ?? raw["Hash"] ?? raw["file_hash"] ?? raw["FileHash"] ?? raw["audio_hash"] ?? qualityHashes["exhigh"] ?? qualityHashes["standard"] ?? qualityHashes["lossless"])
++        let albumAudioId = string(raw["album_audio_id"] ?? raw["albumAudioId"] ?? raw["audio_id"] ?? raw["audioid"] ?? raw["mixsongid"] ?? raw["songid"] ?? raw["id"])
++        let explicitMixID = string(raw["MixSongID"] ?? raw["mixsongid"] ?? raw["mix_song_id"])
++        let inferredMixID = raw["AlbumAudioID"] == nil ? string(raw["album_audio_id"] ?? raw["albumAudioId"]) : ""
++        let mixSongID = explicitMixID.isEmpty ? inferredMixID : explicitMixID
++        var title = clean(string(raw["songname"] ?? raw["song_name"] ?? raw["name"] ?? raw["title"]))
++        var artist = clean(string(raw["singername"] ?? raw["singer_name"] ?? raw["author_name"] ?? raw["singer"] ?? raw["artist"]))
++        let filename = clean(string(raw["filename"] ?? raw["FileName"]))
++        if !filename.isEmpty {
++            let parts = filename.components(separatedBy: " - ")
++            if parts.count >= 2 {
++                if artist.isEmpty { artist = clean(parts[0]) }
++                if title.isEmpty || title == filename { title = clean(parts.dropFirst().joined(separator: " - ")) }
++            } else if title.isEmpty {
++                title = filename
++            }
++        }
++        guard !title.isEmpty, !hash.isEmpty || !albumAudioId.isEmpty else { return nil }
++        let album = string(raw["album_name"] ?? raw["albumname"] ?? raw["album"] ?? (raw["albuminfo"] as? [String: Any])?["name"])
++        let cover = normalizeURL(
++            string(raw["pic"] ?? raw["img"] ?? raw["image"] ?? raw["cover"] ?? raw["album_sizable_cover"] ?? raw["sizable_cover"] ?? trans["union_cover"])
++        )
++        let durRaw = double(raw["timelength"] ?? raw["time_length"] ?? raw["timelen"] ?? raw["duration"] ?? raw["interval"])
++        let seconds = durRaw > 1000 ? durRaw / 1000.0 : durRaw
++        return KugouTrack(
++            hash: hash,
++            albumAudioId: albumAudioId,
++            albumId: string(raw["album_id"] ?? raw["albumid"] ?? raw["AlbumID"] ?? raw["albumId"]),
++            mixSongID: mixSongID.isEmpty ? nil : mixSongID,
++            qualityHashes: qualityHashes,
++            name: title,
++            artists: artist.isEmpty ? clean(string(raw["h5_author_name"] ?? raw["authors"])) : artist,
++            album: album,
++            coverURL: URL(string: cover),
++            durationSeconds: seconds,
++            fee: kugouVIPFee(raw)
++        )
++    }
++
++    private static func qualityHashes(raw: [String: Any], trans: [String: Any]) -> [String: String] {
++        let values: [(String, String)] = [
++            ("standard", string(raw["128hash"] ?? raw["hash"] ?? raw["Hash"] ?? raw["file_hash"] ?? raw["FileHash"] ?? trans["ogg_128_hash"])),
++            ("exhigh", string(raw["320hash"] ?? raw["HQFileHash"] ?? raw["HQHash"] ?? trans["ogg_320_hash"])),
++            ("lossless", string(raw["sqhash"] ?? raw["SQFileHash"] ?? raw["flac_hash"] ?? raw["SQHash"] ?? trans["sqhash"])),
++            ("hires", string(raw["hrhash"] ?? raw["high_hash"] ?? raw["ResFileHash"] ?? raw["HiResHash"] ?? trans["high_hash"])),
++        ]
++        var result: [String: String] = [:]
++        for (key, value) in values where !value.isEmpty {
++            result[key] = value
++        }
++        return result
++    }
++
++    private static func qualityHashCandidates(primary: String?, qualityHashes: [String: String]?, quality requestedQuality: KugouQuality? = nil) -> [String] {
++        let requested = requestedQuality ?? .exhigh
++        let order: [String]
++        switch requested {
++        case .hires:
++            order = ["hires", "lossless", "exhigh", "standard"]
++        case .lossless:
++            order = ["lossless", "exhigh", "standard"]
++        case .exhigh, .higher:
++            order = ["exhigh", "standard"]
++        case .standard:
++            order = ["standard"]
++        }
++        var seen = Set<String>()
++        var result: [String] = []
++        func append(_ value: String?) {
++            let hash = (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
++            guard !hash.isEmpty, !seen.contains(hash) else { return }
++            seen.insert(hash)
++            result.append(hash)
++        }
++        for key in order { append(qualityHashes?[key]) }
++        append(primary)
++        ["hires", "lossless", "exhigh", "standard"].forEach { append(qualityHashes?[$0]) }
++        return result
++    }
++
++    private static func vipTypeCandidates(_ vipType: Int) -> [Int] {
++        let values = vipType > 0 ? [vipType, 0] : [0]
++        var seen = Set<Int>()
++        return values.filter { seen.insert($0).inserted }
++    }
++
++    private static func clean(_ value: String) -> String {
++        value
++            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
++            .replacingOccurrences(of: "&amp;", with: "&")
++            .replacingOccurrences(of: "&quot;", with: "\"")
++            .replacingOccurrences(of: "&#39;", with: "'")
++            .replacingOccurrences(of: "&lt;", with: "<")
++            .replacingOccurrences(of: "&gt;", with: ">")
++            .replacingOccurrences(of: "&nbsp;", with: " ")
++            .replacingOccurrences(of: #"\.(mp3|flac|m4a|aac|ogg|wav)$"#, with: "", options: .regularExpression)
++            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
++            .trimmingCharacters(in: .whitespacesAndNewlines)
++    }
++
++    /// 付费标记（网易云语义：0 免费、1 VIP；显式 fee 值原样返回）。
++    private static func kugouVIPFee(_ raw: [String: Any]) -> Int {
++        let explicitKeys: Set<String> = [
++            "fee", "feetype", "fee_type", "pay_type", "paytype", "paytype320",
++            "pay_type_320", "pay_type_sq", "media_pay_type", "needpay", "need_pay"
++        ]
++        let boolKeys: Set<String> = [
++            "vip", "isvip", "is_vip", "onlyvipplayable", "only_vip_playable",
++            "viprequired", "vip_required", "needvip", "need_vip"
++        ]
++        var explicit = 0
++        var privilege = 0
++        var flag = false
++        func walk(_ value: Any) {
++            if let dict = value as? [String: Any] {
++                for (key, child) in dict {
++                    let normalized = key
++                        .replacingOccurrences(of: "_", with: "")
++                        .replacingOccurrences(of: "-", with: "")
++                        .lowercased()
++                    let lower = key.lowercased()
++                    if explicitKeys.contains(lower) || explicitKeys.contains(normalized) {
++                        explicit = max(explicit, int(child))
++                    }
++                    if lower == "privilege" || lower == "media_privilege" || lower == "320privilege" || lower == "sqprivilege" {
++                        privilege = max(privilege, int(child))
++                    }
++                    if boolKeys.contains(lower) || boolKeys.contains(normalized) {
++                        if let bool = child as? Bool, bool { flag = true }
++                        if int(child) > 0 { flag = true }
++                        let text = string(child).lowercased()
++                        if text == "true" || text.contains("vip") || text.contains("会员") { flag = true }
++                    }
++                    walk(child)
++                }
++            } else if let array = value as? [Any] {
++                array.forEach(walk)
++            }
++        }
++        walk(raw)
++        if explicit > 0 { return explicit }
++        if privilege >= 9 { return 1 }
++        if flag { return 1 }
++        return 0
++    }
++
++    // MARK: - JSON 取值工具
++
++    private static func deepString(_ obj: Any, names: [String]) -> String {
++        if let value = deepValue(obj, names: names), let array = value as? [Any] {
++            return array.first.map { string($0) } ?? ""
++        }
++        return string(deepValue(obj, names: names))
++    }
++
++    private static func deepInt(_ obj: Any, names: [String]) -> Int { int(deepValue(obj, names: names)) }
++
++    private static func deepArrays(_ obj: Any, names: [String]) -> [[String: Any]] {
++        var best: [[String: Any]] = []
++        func walk(_ value: Any) {
++            if let array = value as? [[String: Any]], array.count > best.count {
++                best = array
++            } else if let dict = value as? [String: Any] {
++                for (key, child) in dict {
++                    if names.contains(where: { $0.lowercased() == key.lowercased() }) {
++                        walk(child)
++                    }
++                }
++                if best.isEmpty {
++                    dict.values.forEach(walk)
++                }
++            } else if let array = value as? [Any] {
++                for child in array { walk(child) }
++            }
++        }
++        walk(obj)
++        return best
++    }
++
++    private static func deepValue(_ obj: Any, names: [String]) -> Any? {
++        let wanted = Set(names.map { $0.lowercased() })
++        func walk(_ value: Any) -> Any? {
++            if let dict = value as? [String: Any] {
++                for (key, child) in dict where wanted.contains(key.lowercased()) {
++                    return child
++                }
++                for child in dict.values {
++                    if let found = walk(child) { return found }
++                }
++            } else if let array = value as? [Any] {
++                for child in array {
++                    if let found = walk(child) { return found }
++                }
++            }
++            return nil
++        }
++        return walk(obj)
++    }
++
++    private static func string(_ value: Any?) -> String {
++        if let s = value as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
++        if let n = value as? NSNumber { return n.stringValue }
++        return ""
++    }
++
++    private static func int(_ value: Any?) -> Int {
++        if let i = value as? Int { return i }
++        if let n = value as? NSNumber { return n.intValue }
++        if let s = value as? String { return Int(s) ?? 0 }
++        return 0
++    }
++
++    private static func double(_ value: Any?) -> Double {
++        if let d = value as? Double { return d }
++        if let n = value as? NSNumber { return n.doubleValue }
++        if let s = value as? String { return Double(s) ?? 0 }
++        return 0
++    }
++
++    private static func urlEncode(_ text: String) -> String {
++        text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text
++    }
++
++    private static var browserUA: String {
++        "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
++    }
++}
++
++/// 3.1 `ProviderRequestError` 同款（改名：避免与 C3 汽水移植可能带来的
++/// 同名文件冲突；本文件内专用）。
++enum KugouRequestError: LocalizedError {
++    case network
++    case httpStatus(Int, String)
++    case decoding(String)
++    case unknown(String)
++
++    var errorDescription: String? {
++        switch self {
++        case .network: return "网络连接失败，请检查网络"
++        case .httpStatus(let code, let snippet):
++            return snippet.isEmpty ? "服务器响应异常（\(code)）" : "服务器响应异常（\(code)）\(snippet)"
++        case .decoding:
++            return "音乐平台响应格式异常，请稍后重试"
++        case .unknown(let message): return message
++        }
++    }
++}
++
++/// Why KuGou handed out no playback address (3.1 `KugouPlaybackError` 同款)。
++enum KugouPlaybackError: LocalizedError, Equatable {
++    case missingHash, needsLogin, needsMembership, needsPurchase, loginExpired, verification, noRights
++    case refused(Int)
++
++    static func from(_ json: [String: Any], signedIn: Bool) -> Self {
++        let data = json["data"] as? [String: Any] ?? json
++        func number(_ keys: [String]) -> Int {
++            for source in [json, data] {
++                for key in keys {
++                    if let value = source[key] as? Int { return value }
++                    if let value = source[key] as? String, let parsed = Int(value) { return parsed }
++                }
++            }
++            return 0
++        }
++        let code = number(["error_code", "errcode"])
++        switch code {
++        case 20018: return signedIn ? .loginExpired : .needsLogin
++        case 20028: return .verification
++        default: break
++        }
++        let gates = (data["fail_process"] as? [Any] ?? json["fail_process"] as? [Any] ?? []).map { String(describing: $0).lowercased() }
++        if gates.contains(where: { $0.contains("vip") || $0.contains("pkg") }) { return signedIn ? .needsMembership : .needsLogin }
++        if gates.contains(where: { $0.contains("buy") }) { return .needsPurchase }
++        switch number(["status"]) {
++        case 2: return signedIn ? .needsMembership : .needsLogin
++        case 3: return .noRights
++        default: return .refused(code)
++        }
++    }
++
++    var errorDescription: String? {
++        switch self {
++        case .missingHash: return String(localized: "歌曲缺少文件标识，请重新搜索后播放")
++        case .needsLogin: return String(localized: "需要登录会员账号")
++        case .needsMembership: return String(localized: "当前账号没有播放权限，需要会员")
++        case .needsPurchase: return String(localized: "需要购买单曲或专辑")
++        case .loginExpired: return String(localized: "登录已失效，请重新登录")
++        case .verification: return String(localized: "账号触发了平台安全验证，请稍后再试")
++        case .noRights: return String(localized: "暂无版权")
++        case .refused(0): return String(localized: "没有返回播放地址")
++        case .refused(let code): return String(localized: "播放请求被拒绝（\(code)）")
++        }
++    }
++}
++
++private extension Data {
++    var kgHexString: String {
++        map { String(format: "%02x", $0) }.joined()
++    }
++}
++
++private extension String {
++    var kgMD5Hex: String {
++        Insecure.MD5.hash(data: Data(utf8)).map { String(format: "%02x", $0) }.joined()
++    }
++}
+diff --git a/Sources/Kumone/Core/API/Providers/KugouMusicAuth.swift b/Sources/Kumone/Core/API/Providers/KugouMusicAuth.swift
+new file mode 100644
+index 0000000..33d4732
+--- /dev/null
++++ b/Sources/Kumone/Core/API/Providers/KugouMusicAuth.swift
+@@ -0,0 +1,210 @@
++// Adapted from XIaodou0416/Beans-Music (MIT); see ThirdPartyNotices/Beans-Music.md.
++// Ported from Antunes 3.1 `KugouMusicAuth.swift` (160 lines) for Kmusic / Kumone 0.4.0.
++//
++// 身份区分（不要混用）：
++//   * 本类是“登录官方”酷狗的会话持有者：扫码登录后的 token + userid + 设备号
++//     （KUGOU_API_MID / dfid / guid），服务于“我的歌单 / VIP / 官方取流”。
++//   * Kumone 0.4.0 自带的 `KugouAudioSourceProvider`（Core/Player/）是另一回事：
++//     匿名备用音源，用酷狗公开搜索给网易云灰歌解锁，不含任何登录态；不要动它，
++//     也不要把两个身份的凭证混在一起。
++//
++// 与 3.1 的存储差异（按 C4 任务书与 B2 INTERFACE.md）：
++//   * 登录态落盘不再走本类：登录成功后由 UI 调
++//     `ExtraPlatformAuthStore.saveAndActivate(platform: .kugou, credentials:)`
++//     进 Keychain 多账号槽；本类的 `restore(_:)` 只写内存，不写任何持久化。
++//   * 3.1 的持久化键 `beans.kugou.auth.v2` 只保留为兼容读路径：init 时若
++//     Keychain 里（3.1 的 service `com.antunes.music-accounts` 下）还有
++//     Antunes 1.1.0 留下的凭证，读进来恢复内存会话；本类永不写回该键，
++//     `logout()` 也不删它（那是 Antunes 的数据，删了会把 Antunes 也登出）。
++//   * `saveAndActivate` 成功后 UI 须自行恢复本单例（B2 store 不替你恢复）：
++//     先 `saveAndActivate`，成功后再 `KugouMusicAuth.shared.restore(credentials)`；
++//     启动 / 切号时用 `ExtraPlatformAuthStore.shared.activeCredentials()` 恢复。
++//   * 退出登录时 UI 须先调 `KugouMusicAuth.shared.logout()` 清服务端会话，
++//     再调 store 的 `logout()`（或订阅 `activePlatformDidChangeNotification`
++//     后清）；B2 store 的 `logout()` 只清本地记录，不调本类的 logout。
++import Combine
++import CryptoKit
++import Foundation
++import Security
++
++/// 酷狗登录态（内存会话 + 设备号）。
++///
++/// `auth` 是唯一的凭证事实来源：`token` / `userid` / `KUGOU_API_MID` /
++/// `dfid` / `KUGOU_API_GUID` / `vipType` / `nickname` / `avatar`。
++/// `KugouMusicAPI` 的每个请求都从这里取 token / mid / dfid / Cookie。
++final class KugouMusicAuth: ObservableObject {
++    static let shared = KugouMusicAuth()
++
++    @Published private(set) var isLoggedIn = false
++    @Published private(set) var userId = ""
++    @Published private(set) var nickname = ""
++    @Published private(set) var avatarURL: URL?
++    @Published private(set) var vipBadge: String?
++
++    private var auth: [String: String] = [:]
++
++    private init() {
++        // 兼容读路径（只读一次）：Antunes 1.1.0 留下的凭证还在，就恢复内存会话。
++        // 没有也不报错；正常登录流程不依赖它。
++        if let saved = Self.readLegacyCredentials() {
++            auth = saved
++            apply(saved)
++        }
++    }
++
++    var exportedCredentials: [String: String] { auth }
++
++    /// 恢复内存会话（登录成功 / 启动 / 切号时由 UI 调）。
++    /// 只写内存，不落盘；落盘由 `ExtraPlatformAuthStore.saveAndActivate` 负责。
++    func restore(_ value: [String: String]) {
++        auth = value
++        apply(value)
++        updatePublishedState {
++            NotificationCenter.default.post(name: .kugouLoginDidUpdate, object: nil)
++        }
++    }
++
++    var token: String { auth["token"] ?? "" }
++    var mid: String { auth["KUGOU_API_MID"] ?? auth["mid"] ?? Self.defaultMid }
++    var dfid: String { auth["dfid"] ?? auth["DFID"] ?? "-" }
++    var guid: String { auth["KUGOU_API_GUID"] ?? "" }
++    var vipType: Int { Int(auth["vipType"] ?? auth["vip_type"] ?? "0") ?? 0 }
++
++    var cookieHeader: String {
++        var items = [
++            ("userid", userId),
++            ("token", token),
++            ("KUGOU_API_MID", mid),
++            ("dfid", dfid),
++        ]
++        if vipType > 0 {
++            items.append(("vipType", "\(vipType)"))
++            items.append(("viptype", "\(vipType)"))
++        }
++        return items
++            .filter { !$0.1.isEmpty }
++            .map { "\($0.0)=\($0.1)" }
++            .joined(separator: "; ")
++    }
++
++    /// 补齐设备号（guid / mid / mac / dev）。只写内存；3.1 里这里会落盘，
++    /// Kmusic 里不落盘——登录成功后 `saveAndActivate` 存的已是带设备号的凭证。
++    func prepareDevice() {
++        var next = auth
++        _ = Self.ensureDevice(&next)
++        guard next != auth else { return }
++        auth = next
++        apply(next)
++    }
++
++    func saveDeviceDFID(_ dfid: String) {
++        guard !dfid.isEmpty else { return }
++        guard auth["dfid"] != dfid else { return }
++        var next = auth
++        next["dfid"] = dfid
++        auth = next
++        apply(next)
++    }
++
++    /// 清掉内存会话并发出登录态变化通知。不删兼容读路径的旧键
++    ///（那是 Antunes 的数据），不碰 `ExtraPlatformAuthStore` 的记录；
++    ///UI 按 VERIFICATION.md 的退出流程另行调 store 的 `logout()`。
++    func logout() {
++        auth = [:]
++        updatePublishedState {
++            self.isLoggedIn = false
++            self.userId = ""
++            self.nickname = ""
++            self.avatarURL = nil
++            self.vipBadge = nil
++            NotificationCenter.default.post(name: .kugouLoginDidUpdate, object: nil)
++        }
++    }
++
++    private func apply(_ value: [String: String]) {
++        let nextUserId = (value["userid"] ?? value["user_id"] ?? "").filter(\.isNumber)
++        let token = value["token"] ?? ""
++        let nextIsLoggedIn = !nextUserId.isEmpty && !token.isEmpty
++        let nextNickname = value["nickname"]?.removingPercentEncoding ?? value["nickname"] ?? ""
++        let nextAvatarURL = URL(string: value["avatar"] ?? "")
++        let vip = Int(value["vipType"] ?? value["vip_type"] ?? "0") ?? 0
++
++        // URLSession completion handlers may resume on a non-main executor. SwiftUI
++        // observes these properties, so publish the complete auth snapshot on the
++        // main thread as one transaction instead of mutating @Published directly.
++        updatePublishedState {
++            if self.userId != nextUserId { self.userId = nextUserId }
++            if self.isLoggedIn != nextIsLoggedIn { self.isLoggedIn = nextIsLoggedIn }
++            if self.nickname != nextNickname { self.nickname = nextNickname }
++            if self.avatarURL != nextAvatarURL { self.avatarURL = nextAvatarURL }
++            let nextBadge = vip > 0 ? "VIP" : nil
++            if self.vipBadge != nextBadge { self.vipBadge = nextBadge }
++        }
++    }
++
++    /// Keep authentication/network code synchronous while making every observable
++    /// state change main-thread-only. `sync` is intentional here: callers such as
++    /// `pollQR` must see the new login state before they build the next request.
++    private func updatePublishedState(_ update: @escaping () -> Void) {
++        if Thread.isMainThread {
++            update()
++        } else {
++            DispatchQueue.main.sync(execute: update)
++        }
++    }
++
++    @discardableResult
++    static func ensureDevice(_ obj: inout [String: String]) -> [String: String] {
++        let guid = obj["KUGOU_API_GUID"] ?? UUID().uuidString
++        obj["KUGOU_API_GUID"] = guid
++        obj["KUGOU_API_MID"] = obj["KUGOU_API_MID"] ?? calculateMid(seed: guid)
++        obj["KUGOU_API_MAC"] = obj["KUGOU_API_MAC"] ?? randomString(12)
++        obj["KUGOU_API_DEV"] = obj["KUGOU_API_DEV"] ?? randomString(16)
++        return obj
++    }
++
++    private static var defaultMid: String {
++        calculateMid(seed: "coda-kugou")
++    }
++
++    private static func calculateMid(seed: String) -> String {
++        let hex = Insecure.MD5.hash(data: Data(seed.utf8)).map { String(format: "%02x", $0) }.joined()
++        let prefix = String(hex.prefix(15))
++        if let value = UInt64(prefix, radix: 16) { return "\(value)" }
++        return hex
++    }
++
++    private static func randomString(_ length: Int) -> String {
++        let chars = Array("1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ")
++        return String((0..<length).map { _ in chars[Int.random(in: 0..<chars.count)] })
++    }
++
++    // MARK: - 兼容读路径（只读，永不写）
++
++    /// 3.1 的 `ProviderCredentialDefaults` 的 service 与 3.1 `KugouMusicAuth` 的键。
++    /// 只在 init 时读一次；读不到就当没有，不报错。
++    private static let legacyService = "com.antunes.music-accounts"
++    private static let legacyKey = "beans.kugou.auth.v2"
++
++    private static func readLegacyCredentials() -> [String: String]? {
++        let query: [String: Any] = [
++            kSecClass as String: kSecClassGenericPassword,
++            kSecAttrService as String: legacyService,
++            kSecAttrAccount as String: legacyKey,
++            kSecReturnData as String: true,
++            kSecMatchLimit as String: kSecMatchLimitOne,
++        ]
++        var result: CFTypeRef?
++        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
++              let data = result as? Data,
++              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String]
++        else { return nil }
++        return dict
++    }
++}
++
++extension Notification.Name {
++    /// 酷狗登录态变化（登录 / 恢复 / 退出时发出）。
++    /// 3.1 用的是 `antunes.kugouLoginDidUpdate`；Kmusic 改用自家域名。
++    static let kugouLoginDidUpdate = Notification.Name("com.kmusic.kugouLoginDidUpdate")
++}

@@ -1,0 +1,28 @@
+diff --git a/Sources/Kumone/Core/Storage/KumonePaths.swift b/Sources/Kumone/Core/Storage/KumonePaths.swift
+index 2698599..d5c068b 100644
+--- a/Sources/Kumone/Core/Storage/KumonePaths.swift
++++ b/Sources/Kumone/Core/Storage/KumonePaths.swift
+@@ -1,7 +1,22 @@
+ import Foundation
+ 
+-enum KumonePaths {
++/// 与 Antunes 的 KumonePaths.patch 同款存储重定向，但多做一步：
++/// Antunes 的桥拷进 KumoneCore 模块内部，用 internal 就够；
++/// Kmusic 的桥（Sources/KmusicPlugin/KmusicPluginBridge.swift）留在插件 target，
++/// 只能调公开 API，所以这里把类型与重定向入口一并公开。
++/// 锚点已在 Kumone 0.4.0（tag v0.4.0，8cb1110）上核对：本文件头 7 行与
++/// Antunes 3.1 的逐行相同，见 work/A0-skeleton/VERIFICATION.md。
++public enum KumonePaths {
++    /// 插件模式下由宿主注入的目录。Gnoix 插件没有自己的 App 沙盒根，
++    /// 数据要写进宿主给的 context.storage.dataDirectory。
++    /// 由 KmusicPluginBridge.configureStorage() 在首帧前设置；
++    /// 不设置时保持原行为（Library/Application Support/Kumone）。
++    /// 注意：各 store 的 static let 在首次访问时才读这个值，
++    /// 所以设置时机必须早于 DownloadManager.start() / account.bootstrap()。
++    public static var overrideApplicationSupport: URL?
++
+     static var applicationSupport: URL {
++        if let overrideApplicationSupport { return overrideApplicationSupport }
+         #if DEBUG
+         if let path = Bundle.main.object(forInfoDictionaryKey: "KumoneTestingDirectory") as? String {
+             return URL(fileURLWithPath: path, isDirectory: true)

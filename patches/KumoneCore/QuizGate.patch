@@ -1,0 +1,17 @@
+diff --git a/Sources/Kumone/Features/KumoneRootViewController+iOS.swift b/Sources/Kumone/Features/KumoneRootViewController+iOS.swift
+--- a/Sources/Kumone/Features/KumoneRootViewController+iOS.swift
++++ b/Sources/Kumone/Features/KumoneRootViewController+iOS.swift
+@@ -46,8 +46,13 @@ public final class KumoneRootViewController: UIViewController {
+     public override func viewDidLoad() {
+         super.viewDidLoad()
+         view.backgroundColor = .systemBackground
+         view.tintColor = NativeTheme.accent
++
++        // Kmusic: skip the first-launch quiz gate. Configure the NetEase
++        // endpoints directly (api 163 / cdn 126 -> music.163.com), so the
++        // gate below always takes the installShell branch.
++        if !Upstream.isConfigured { Upstream.configure(.init(api: 163, cdn: 126)) }
+ 
+         if Upstream.isConfigured || KumonePaths.isOfflineUITest {
+             installShell(animated: false)
+         } else {

@@ -1,0 +1,428 @@
+diff --git a/Sources/Kumone/Features/Home/HomeViewController+iOS.swift b/Sources/Kumone/Features/Home/HomeViewController+iOS.swift
+index 3722ed9..732222d 100644
+--- a/Sources/Kumone/Features/Home/HomeViewController+iOS.swift
++++ b/Sources/Kumone/Features/Home/HomeViewController+iOS.swift
+@@ -28,8 +28,10 @@ final class HomeViewController: UIViewController, UICollectionViewDelegate {
+ 
+     override func viewDidLoad() {
+         super.viewDidLoad()
+-        navigationItem.title = String(localized: "推荐")
+-        navigationItem.largeTitleDisplayMode = .always
++        // Kmusic：顶部"推荐"两字去掉（导航栏变空条；大标题滚动收起效果随之消失）。
++        // 顶部胶囊钉在 safeArea 顶 + 6pt，不再需要 Antunes PillUp 的 -54pt 上移。
++        navigationItem.title = ""
++        navigationItem.largeTitleDisplayMode = .never
+         view.backgroundColor = .systemBackground
+ 
+         collectionView = ShelfCollectionView(frame: .zero, collectionViewLayout: makeLayout())
+diff --git a/Sources/Kumone/Features/IOSPhoneShellController+iOS.swift b/Sources/Kumone/Features/IOSPhoneShellController+iOS.swift
+index 17482df..8b05b4c 100644
+--- a/Sources/Kumone/Features/IOSPhoneShellController+iOS.swift
++++ b/Sources/Kumone/Features/IOSPhoneShellController+iOS.swift
+@@ -96,11 +96,13 @@ final class IOSPhoneShellController: UIViewController, UITabBarControllerDelegat
+     }()
+ 
+     // iOS < 26 chrome
+-    private var glassBar: GlassTabBarView?
+-    private var chromeStack: UIStackView?
+     private var legacyMiniPlayer: IOSMiniPlayerView?
+     private var legacyMiniContainer: UIView?
+ 
++    // Kmusic 悬浮胶囊（代替已藏的底栏）：小房子 + 顶部导航。
++    private var homeCapsule: KmusicFloatingHomeCapsule?
++    private var topNavPill: KmusicTopNavPill?
++
+     // iOS 26 accessory
+     private var accessoryMiniPlayer: IOSMiniPlayerView?
+ 
+@@ -138,6 +140,9 @@ final class IOSPhoneShellController: UIViewController, UITabBarControllerDelegat
+             .store(in: &bag)
+         // Laid over everything, chrome included, like the SwiftUI overlay.
+         view.addPinnedSubview(ambientView)
++        // Kmusic：底栏已藏，导航走悬浮胶囊（小房子 + 顶部导航），挂在壳 view 最上层。
++        installKmusicChrome()
++        updateKmusicChromeVisibility()
+ 
+         player.$currentTrack
+             .map { $0 != nil }
+@@ -228,13 +233,15 @@ final class IOSPhoneShellController: UIViewController, UITabBarControllerDelegat
+         let selection = tabs.contains(previous) ? previous : .home
+         if #available(iOS 26.0, *) {
+             tabController.setTabs(systemTabList(), animated: view.window != nil)
++            // setTabs 可能重置显隐，重新藏栏（见 configureSystemTabs 注释）。
++            tabController.setTabBarHidden(true, animated: view.window != nil)
+             if let tab = systemTabs[selection] as? UITab { tabController.selectedTab = tab }
+         } else {
+             tabController.setViewControllers(tabs.map { stacks[$0]! }, animated: false)
+             tabController.selectedViewController = stacks[selection]
+-            rebuildGlassBar(selection: selection)
+         }
+         updateSearchButton()
++        updateKmusicChromeVisibility()
+     }
+ 
+     /// Without a search tab, search lives behind a magnifying glass in
+@@ -274,6 +281,11 @@ final class IOSPhoneShellController: UIViewController, UITabBarControllerDelegat
+     private func configureSystemTabs() {
+         tabController.tabs = systemTabList()
+         tabController.tabBarMinimizeBehavior = .onScrollDown
++        // Kmusic：底栏整行藏掉（iOS 18+ API）。迷你条仍走 tab bar 的 bottom
++        // accessory——藏栏是否连 accessory 一起藏、藏栏后 accessory 的系统底边距，
++        // 代码里无答案，见 VERIFICATION.md（待真机验证；若 accessory 随栏消失，
++        // iOS 26 改走 legacyOverlay 式悬浮迷你条）。
++        tabController.setTabBarHidden(true, animated: false)
+     }
+ 
+     private var hasMiniPlayer = false
+@@ -308,57 +320,81 @@ final class IOSPhoneShellController: UIViewController, UITabBarControllerDelegat
+         }
+     }
+ 
+-    private func makeGlassBar(selection: IOSTab) -> GlassTabBarView {
+-        let items: [GlassTabBarView.Item] = visibleTabs.map {
+-            .init(tab: $0, title: $0.title, icon: $0.legacyIcon)
+-        }
+-        let bar = GlassTabBarView(items: items, selection: selection)
+-        bar.onSelect = { [weak self] tab in self?.select(tab) }
+-        bar.onReselect = { [weak self] tab in self?.stacks[tab]?.popToRootViewController(animated: true) }
+-        return bar
+-    }
+-
+-    /// The glass bar's items are fixed at creation: swap in a new bar.
+-    private func rebuildGlassBar(selection: IOSTab) {
+-        guard let chromeStack, let old = glassBar else { return }
+-        let bar = makeGlassBar(selection: selection)
+-        let index = chromeStack.arrangedSubviews.firstIndex(of: old) ?? chromeStack.arrangedSubviews.count
+-        old.removeFromSuperview()
+-        chromeStack.insertArrangedSubview(bar, at: index)
+-        glassBar = bar
+-    }
+-
++    /// Kmusic：iOS <26 只装迷你条，不创建底栏（`GlassTabBarView` 不再挂载，
++    /// 文件本身留在树里，未删）。迷你条右侧预留 90pt = 18 外边距 + 68 胶囊 + 4 间隙。
+     private func installLegacyChrome() {
+-        let bar = makeGlassBar(selection: .home)
+-        glassBar = bar
+-
+         let mini = IOSMiniPlayerView(presentation: .legacyOverlay)
+         legacyMiniPlayer = mini
+         let miniContainer = UIView()
+-        miniContainer.addPinnedSubview(mini, insets: UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12))
++        miniContainer.addPinnedSubview(mini, insets: UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 90))
+         mini.heightAnchor.constraint(equalToConstant: Theme.Layout.FloatingChrome.miniPlayerHeight).isActive = true
+         miniContainer.isHidden = true
+         miniContainer.alpha = 0
+         legacyMiniContainer = miniContainer
+ 
+-        let stack = UIStackView(arrangedSubviews: [miniContainer, bar])
+-        chromeStack = stack
+-        stack.axis = .vertical
+-        stack.spacing = Theme.Layout.FloatingChrome.barSpacing
+-        stack.translatesAutoresizingMaskIntoConstraints = false
+-        view.addSubview(stack)
++        miniContainer.translatesAutoresizingMaskIntoConstraints = false
++        view.addSubview(miniContainer)
+         NSLayoutConstraint.activate([
+-            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+-            stack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor,
+-                                          constant: -Theme.Layout.FloatingChrome.bottomMargin),
++            miniContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
++            miniContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
++            miniContainer.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor,
++                                                  constant: -Theme.Layout.FloatingChrome.bottomMargin),
+         ])
+         updateLegacySafeArea()
+     }
+ 
++    /// Kmusic 悬浮胶囊：小房子（右下，与迷你条垂直居中）+ 顶部导航（右上，
++    /// safeArea 顶 + 6pt）。只在主页/我的显示（`updateKmusicChromeVisibility`）。
++    /// 挂在壳 view 最上层（ambientView 之后），与 tabController 的 view 无关，
++    /// 因此不可能碰到 Gnoix 宿主的底栏。
++    private func installKmusicChrome() {
++        let capsule = KmusicFloatingHomeCapsule()
++        capsule.onTap = { [weak self] in
++            guard let self else { return }
++            self.select(self.selectedTab == .home ? .library : .home)
++        }
++        view.addSubview(capsule)
++        // 迷你条高 52pt、胶囊 48pt，垂直居中差 2pt；迷你条底边 = safeArea.bottom - 6，
++        // 故胶囊中心 = safeArea.bottom - 6 - 26 = safeArea.bottom - 32。
++        // 胶囊 trailing 钉在 view 边（与迷你条容器同坐标系，90pt 预留才对得上）；
++        // iOS 26 上 accessory 的系统底边距待真机确认，见 VERIFICATION.md。
++        NSLayoutConstraint.activate([
++            capsule.widthAnchor.constraint(equalToConstant: KmusicFloatingHomeCapsule.capsuleWidth),
++            capsule.heightAnchor.constraint(equalToConstant: KmusicFloatingHomeCapsule.capsuleHeight),
++            capsule.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18),
++            capsule.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -32),
++        ])
++        homeCapsule = capsule
++
++        let pill = KmusicTopNavPill()
++        pill.onSearch = { [weak self] in
++            // 搜索推在家 stack 上：先切回家再推，否则推到不可见的栈上。
++            self?.select(.home)
++            self?.stacks[.home]?.pushDestination(.search(""))
++        }
++        pill.onSwitchAccount = { [weak self] in self?.select(.library) }
++        pill.onSettings = { AppRouter.shared.presentSettings() }
++        view.addSubview(pill)
++        NSLayoutConstraint.activate([
++            pill.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
++            pill.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
++        ])
++        topNavPill = pill
++    }
++
++    /// 胶囊只在主页/我的显示（对标 Antunes 的 `activeTab == .home || activeTab == .library`）。
++    private func updateKmusicChromeVisibility() {
++        let tab = selectedTab
++        let visible = tab == .home || tab == .library
++        homeCapsule?.isHidden = !visible
++        topNavPill?.isHidden = !visible
++        homeCapsule?.setTargetHome(tab == .home)
++    }
++
+     private func select(_ tab: IOSTab) {
+         guard let stack = stacks[tab] else { return }
+         tabController.selectedViewController = stack
++        updateKmusicChromeVisibility()
+     }
+ 
+     private func setLegacyMiniPlayerVisible(_ visible: Bool, animated: Bool) {
+@@ -381,20 +417,20 @@ final class IOSPhoneShellController: UIViewController, UITabBarControllerDelegat
+                        animations: changes)
+     }
+ 
+-    /// Pages clear the floating bars through their safe area.
++    /// Pages clear the floating mini player through their safe area.
++    /// Kmusic：底栏已藏，只剩迷你条。无曲目时不预留；有曲目时按 Coda 同款公式
++    /// 取 70 = 迷你条 52 + 底边距 6 + 呼吸 12。
+     private func updateLegacySafeArea() {
+         let chrome = Theme.Layout.FloatingChrome.self
+-        var bottom = chrome.tabBarHeight + chrome.bottomMargin
+-        if hasMiniPlayer { bottom += chrome.miniPlayerHeight + chrome.barSpacing }
+-        tabController.additionalSafeAreaInsets.bottom = bottom
++        tabController.additionalSafeAreaInsets.bottom = hasMiniPlayer
++            ? chrome.miniPlayerHeight + chrome.bottomMargin + chrome.extraPadding
++            : 0
+     }
+ 
+     // MARK: UITabBarControllerDelegate
+ 
+     func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
+-        if let tab = stacks.first(where: { $0.value === viewController })?.key {
+-            glassBar?.setSelection(tab, animated: true)
+-        }
++        updateKmusicChromeVisibility()
+     }
+ }
+ #endif
+diff --git a/Sources/Kumone/Features/Player/IOSMiniPlayerView+iOS.swift b/Sources/Kumone/Features/Player/IOSMiniPlayerView+iOS.swift
+index f0cb26c..549b07b 100644
+--- a/Sources/Kumone/Features/Player/IOSMiniPlayerView+iOS.swift
++++ b/Sources/Kumone/Features/Player/IOSMiniPlayerView+iOS.swift
+@@ -29,8 +29,11 @@ final class IOSMiniPlayerView: UIView {
+     private let row = UIStackView()
+     private let summary = SummaryControl()
+     private let previousButton = IconButton(symbol: "backward.fill", pointSize: 14, weight: .semibold, tint: .secondaryLabel)
+-    private let playButton = IconButton(symbol: "play.fill", pointSize: 15, weight: .bold, tint: .label)
++    // Kmusic：播放按钮 tint 由 .label 改为 NativeTheme.accent（A12 改 accent 值后变绿；
++    // 分工：这里只改引用点，色值本身归 A12，见 VERIFICATION.md）。
++    private let playButton = IconButton(symbol: "play.fill", pointSize: 15, weight: .bold, tint: NativeTheme.accent)
+     private let nextButton = IconButton(symbol: "forward.fill", pointSize: 14, weight: .semibold, tint: .secondaryLabel)
++    private let queueButton = IconButton(symbol: "list.bullet", pointSize: 16, weight: .semibold, tint: .secondaryLabel)
+ 
+     init(presentation: Presentation) {
+         self.presentation = presentation
+@@ -51,6 +54,7 @@ final class IOSMiniPlayerView: UIView {
+         row.addArrangedSubview(previousButton)
+         row.addArrangedSubview(playButton)
+         row.addArrangedSubview(nextButton)
++        row.addArrangedSubview(queueButton)
+         (surface?.contentView ?? self).addPinnedSubview(row, insets: UIEdgeInsets(top: 4, left: 12, bottom: 4, right: 6))
+ 
+         summary.addTarget(self, action: #selector(expand), for: .touchUpInside)
+@@ -58,9 +62,18 @@ final class IOSMiniPlayerView: UIView {
+         summary.accessibilityIdentifier = "mini-player-now-playing"
+         previousButton.accessibilityLabel = String(localized: "上一首")
+         nextButton.accessibilityLabel = String(localized: "下一首")
+-        previousButton.addAction(UIAction { [weak self] _ in self?.player.previous() }, for: .touchUpInside)
++        // Kmusic：漫游里"上一首"没有意义，这一格换成删除（trash），与 Antunes 1.1.0 同款。
++        previousButton.addAction(UIAction { [weak self] _ in
++            guard let self else { return }
++            if self.player.isFMMode { self.player.fmTrash() } else { self.player.previous() }
++        }, for: .touchUpInside)
+         playButton.addAction(UIAction { [weak self] _ in self?.player.togglePlayPause() }, for: .touchUpInside)
+         nextButton.addAction(UIAction { [weak self] _ in self?.player.next() }, for: .touchUpInside)
++        // Kmusic：队列按钮。队列 sheet 本体在 NowPlayingViewController 里（cornerQueue），
++        // 迷你条够不到它，先打开正在播放页（与点封面/标题同一入口），队列就在右上角。
++        queueButton.accessibilityLabel = String(localized: "播放列表")
++        queueButton.accessibilityIdentifier = "mini-player-queue"
++        queueButton.addAction(UIAction { [weak self] _ in self?.player.showNowPlaying = true }, for: .touchUpInside)
+ 
+         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+         pan.cancelsTouchesInView = false
+@@ -112,6 +125,7 @@ final class IOSMiniPlayerView: UIView {
+         let inline = presentation.isInline
+         previousButton.isHidden = inline
+         nextButton.isHidden = inline
++        queueButton.isHidden = inline
+         summary.apply(inline: inline)
+     }
+ 
+@@ -129,7 +143,15 @@ final class IOSMiniPlayerView: UIView {
+             }
+             .store(in: &bag)
+         player.$isFMMode
+-            .sinkDistinctOnMain { [weak self] fm in self?.previousButton.isEnabled = !fm }
++            .sinkDistinctOnMain { [weak self] fm in
++                // Kmusic：漫游里上一首格换成删除——图标与文案跟着模式走，按钮保持可用
++                //（0.4.0 原样是直接禁用上一首）。
++                guard let self else { return }
++                self.previousButton.setSymbol(fm ? "trash" : "backward.fill")
++                self.previousButton.accessibilityLabel = fm
++                    ? String(localized: "不喜欢，换一首")
++                    : String(localized: "上一首")
++            }
+             .store(in: &bag)
+     }
+ 
+diff --git a/Sources/Kumone/KmusicShellUI.swift b/Sources/Kumone/KmusicShellUI.swift
+new file mode 100644
+index 0000000..29ead61
+--- /dev/null
++++ b/Sources/Kumone/KmusicShellUI.swift
+@@ -0,0 +1,132 @@
++#if os(iOS)
++import UIKit
++
++/// Kmusic 外壳胶囊（UIKit 版，1:1 对标 Antunes 1.1.0 的 SwiftUI 版，不包 SwiftUI，
++/// 不用 `UIHostingController`）：
++///   * `KmusicFloatingHomeCapsule` ← `AntunesFloatingHomeCapsule`（HousePlayer.patch）
++///   * `KmusicTopNavPill` ← `AntunesTopNavPill`（TopNav.patch）
++/// 材质走现成的 `GlassSurfaceView`（iOS 26 用 `UIGlassEffect`，以下用 blur fallback），
++/// 与 Antunes 的 `floatingHomeGlassCapsule()` / `topNavGlassCapsule()` 同款分支逻辑。
++/// 颜色全部走 `NativeTheme.accent`（A12 改绿后自动变绿），此文件不写死任何色值。
++///
++/// 一个数值坑：`GlassSurfaceView.applyColors()` 会把 shadow radius 除以 2（CA 的
++/// radius 约比 SwiftUI 软一倍），要复现 Antunes 的视觉 radius 8，需传 radius 16。
++///
++/// 切换时的"玻璃特效"：1.1.0 的胶囊本身没有任何切换动画，玻璃就是静态材质——
++/// 这里最多加轻量按压回弹（0.96→1 的 spring 缩放），不改材质/颜色/尺寸。
++final class KmusicFloatingHomeCapsule: UIControl {
++    static let capsuleWidth: CGFloat = 68
++    static let capsuleHeight: CGFloat = 48
++
++    /// 点一下切主页/我的，由壳（`IOSPhoneShellController`）接上 `select(_:)`。
++    var onTap: (() -> Void)?
++
++    private let surface = GlassSurfaceView(shape: .capsule,
++                                           material: .glass(interactive: false,
++                                                            fallback: .systemUltraThinMaterial))
++    private let iconView = UIImageView()
++
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        translatesAutoresizingMaskIntoConstraints = false
++        isAccessibilityElement = true
++        accessibilityTraits = .button
++
++        surface.strokeColor = UIColor.white.withAlphaComponent(0.18)
++        surface.shadow = .init(color: UIColor.black.withAlphaComponent(0.08),
++                               radius: 16, offset: CGSize(width: 0, height: 2))
++        addPinnedSubview(surface)
++
++        iconView.image = UIImage(systemName: "house.fill",
++                                 withConfiguration: UIImage.SymbolConfiguration(pointSize: 22, weight: .semibold))
++        iconView.tintColor = NativeTheme.accent
++        iconView.contentMode = .center
++        iconView.translatesAutoresizingMaskIntoConstraints = false
++        surface.contentView.addSubview(iconView)
++        NSLayoutConstraint.activate([
++            iconView.centerXAnchor.constraint(equalTo: surface.contentView.centerXAnchor),
++            iconView.centerYAnchor.constraint(equalTo: surface.contentView.centerYAnchor),
++        ])
++
++        addTarget(self, action: #selector(didTap), for: .touchUpInside)
++        setTargetHome(true)
++    }
++
++    @available(*, unavailable)
++    required init?(coder: NSCoder) { fatalError() }
++
++    /// 无障碍文案显示目标页（Antunes 同款：`selectedTab == .home ? "我的" : "主页"`）。
++    func setTargetHome(_ isHome: Bool) {
++        accessibilityLabel = isHome ? String(localized: "我的") : String(localized: "主页")
++    }
++
++    @objc private func didTap() { onTap?() }
++
++    override var isHighlighted: Bool {
++        didSet {
++            guard isHighlighted != oldValue else { return }
++            // 轻量按压回弹（0.96→1 spring），是 1.1.0 之外的唯一加法，不改材质/颜色/尺寸。
++            UIView.animate(withDuration: 0.3, delay: 0, usingSpringWithDamping: 0.7,
++                           initialSpringVelocity: 0, options: [.curveEaseOut, .beginFromCurrentState,
++                                                               .allowUserInteraction]) {
++                self.transform = self.isHighlighted
++                    ? CGAffineTransform(scaleX: 0.96, y: 0.96) : .identity
++            }
++        }
++    }
++}
++
++/// 顶部导航胶囊：搜索 / 切换账号 / 设置，三个图标的玻璃胶囊放右上角。
++/// 图标走 `NativeTheme.accent`（A12 改绿后自动变绿）。
++final class KmusicTopNavPill: UIView {
++    /// 切换账号：0.4.0 基线没有多账号切换器（那是登录移植 B2/C 组的工作），
++    /// 此按钮的落点是切到"我的"（账号行在那里）；多账号弹窗落地后改接它。
++    var onSwitchAccount: (() -> Void)?
++    var onSearch: (() -> Void)?
++    var onSettings: (() -> Void)?
++
++    private let surface = GlassSurfaceView(shape: .capsule,
++                                           material: .glass(interactive: false,
++                                                            fallback: .systemUltraThinMaterial))
++
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        translatesAutoresizingMaskIntoConstraints = false
++        isAccessibilityElement = false
++
++        surface.strokeColor = UIColor.white.withAlphaComponent(0.25)
++        surface.shadow = .init(color: UIColor.black.withAlphaComponent(0.12),
++                               radius: 16, offset: CGSize(width: 0, height: 2))
++        addPinnedSubview(surface)
++
++        let stack = UIStackView()
++        stack.axis = .horizontal
++        stack.spacing = 8
++        stack.alignment = .center
++        let accountButton = makeNavButton(icon: "person.2", label: String(localized: "快速切换账号")) { [weak self] in
++            self?.onSwitchAccount?()
++        }
++        let searchButton = makeNavButton(icon: "magnifyingglass", label: String(localized: "搜索音乐")) { [weak self] in
++            self?.onSearch?()
++        }
++        let settingsButton = makeNavButton(icon: "gearshape", label: String(localized: "设置")) { [weak self] in
++            self?.onSettings?()
++        }
++        for button in [accountButton, searchButton, settingsButton] {
++            stack.addArrangedSubview(button)
++        }
++        surface.contentView.addPinnedSubview(stack, insets: UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12))
++    }
++
++    @available(*, unavailable)
++    required init?(coder: NSCoder) { fatalError() }
++
++    private func makeNavButton(icon: String, label: String, action: @escaping () -> Void) -> IconButton {
++        let button = IconButton(symbol: icon, pointSize: 22, weight: .semibold,
++                                tint: NativeTheme.accent, hitSize: 40)
++        button.accessibilityLabel = label
++        button.addAction(UIAction { _ in action() }, for: .touchUpInside)
++        return button
++    }
++}
++#endif

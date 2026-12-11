@@ -1,0 +1,15 @@
+--- a/Sources/Kumone/Core/Storage/DownloadManager.swift
++++ b/Sources/Kumone/Core/Storage/DownloadManager.swift
+@@ -60,6 +60,11 @@
+     static let shared: DownloadManager = {
+         let root = OfflineStore.shared.directory.appendingPathComponent("downloads", isDirectory: true)
++        // Kmusic plugin: foreground-only downloads. A background URLSession
++        // delivers its completion events to the host app delegate, which the
++        // plugin never receives, so background downloads would stall or be
++        // lost when Gnoix goes to the background. Passing nil takes the
++        // existing `.ephemeral` branch in BackgroundDownloadTransport.
+         let manager = DownloadManager(store: .shared, metadata: .shared, persistence: DownloadCatalogStore(directory: root),
+-                                      transport: BackgroundDownloadTransport(inbox: root.appendingPathComponent("inbox")),
++                                      transport: BackgroundDownloadTransport(inbox: root.appendingPathComponent("inbox"), backgroundIdentifier: nil),
+                                       accountScope: AccountStore.shared.offlineScope)
+         manager.observeForeground()
