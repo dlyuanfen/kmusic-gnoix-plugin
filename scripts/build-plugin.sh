@@ -14,7 +14,6 @@ xcodebuild \
   -sdk iphoneos \
   -destination 'generic/platform=iOS' \
   -derivedDataPath build/xcodebuild \
-  BUILD_LIBRARY_FOR_DISTRIBUTION=NO \
   CODE_SIGNING_ALLOWED=NO \
   build
 

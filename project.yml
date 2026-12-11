@@ -54,7 +54,14 @@ targets:
         product: Kingfisher
     settings:
       base:
-        BUILD_LIBRARY_FOR_DISTRIBUTION: NO
+        # 必须 YES（与 Antunes/imusic 一致）：PluginKit 以 library evolution
+        # 构建时，插件对它的静态变量引用走 setter 符号（…vsZ），宿主
+        # Gnoix.app 里的 PluginKit 正是这样导出的；改成 NO 后引用变成
+        # mutable addressor（…vau），宿主没有这个符号，dlopen 直接失败
+        # （run #5–#7 实测：Symbol not found: GnoixRouterAccess.router vau）。
+        # KumoneCore 的 AppIntents 接口验证问题靠“工作流不传全局标志 +
+        # KmusicPlugin target 保持 NO”避开，不要在这里改 NO。
+        BUILD_LIBRARY_FOR_DISTRIBUTION: YES
         SWIFT_VERSION: "5.0"
         IPHONEOS_DEPLOYMENT_TARGET: "16.0"
         SUPPORTED_PLATFORMS: iphoneos
