@@ -1,0 +1,131 @@
+# 在 GitHub 的 macOS runner 上编出成品 Kmusic.gnoixplugin.
+#
+# 这是本仓库的“成品”路径：本机是 Linux、没有 Xcode，编不出 iOS 二进制，
+# 所以成品不在这里编，而是在 GitHub Actions 的 macOS runner 上编。
+# 用法：
+#   1. 把本仓库推到你自己的 GitHub 仓库（公开或私有都行）。
+#   2. 打开仓库的 Actions 页，点 Build Kmusic plugin → Run workflow。
+#   3. 跑完后在 Artifacts 里下载 Kmusic.gnoixplugin，导入 Gnoix。
+#      （设置 → 插件管理，见 Gnoix QUICKSTART §6：插件放 Documents/Plugins
+#       或在设置里导入；manifest 的 apiVersion 要与宿主一致。）
+#
+# 每次跑都会从上游重新拉源码、打补丁、重新编，所以产物永远对应
+# Kumone v0.4.0 + Gnoix main 当时的代码；上游改了契约，CI 会直接编失败，
+# 而不是悄悄给你一个旧版插件。
+#
+# 补丁链状态（见 KMUSIC_PREP §3 工作链，17 个已全部落地）：
+#   - KumonePaths.patch（A0）：存储重定向，KumonePaths 公开化。
+#   - QishuiFix 不再单列：汽水登录移植时随 QishuiLogin.patch 内置
+#     Bundle(for:) 修复（QishuiPassportSession 文件本身已被上游删除）。
+#   - 桥文件不在链里：KmusicPluginBridge.swift 留在插件 target
+#     （Sources/KmusicPlugin/），不拷进 KumoneCore，见其头注释。
+name: Build Kmusic plugin
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - "Sources/**"
+      - "patches/**"
+      - "project.yml"
+      - "manifest.json"
+      - "scripts/**"
+      - ".github/workflows/build-plugin.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Checkout this repo (scaffold)
+        uses: actions/checkout@v4
+        with:
+          path: kmusic-gnoix-plugin
+
+      - name: Checkout Kumone v0.4.0
+        uses: actions/checkout@v4
+        with:
+          repository: missuo/kumone
+          ref: "v0.4.0"
+          path: Kumone
+
+      - name: Checkout Gnoix (PluginKit)
+        uses: actions/checkout@v4
+        with:
+          repository: oilycn/Gnoix
+          path: Gnoix
+
+      - name: Make scripts executable
+        working-directory: kmusic-gnoix-plugin
+        # 脚本是通过 GitHub API 推上去的，丢失了可执行位（100644），
+        # 直接 ./scripts/*.sh 会 Permission denied；这里先恢复。
+        run: chmod +x scripts/*.sh
+
+      - name: Select Xcode
+        run: |
+          # 不要用 DEVELOPER_DIR 环境变量硬指 Xcode 路径：
+          # macos-26 runner 上没有 Xcode_27.2.app，环境变量会让
+          # xcode-select/xcodebuild 直接报 missing DEVELOPER_DIR。
+          # 有 27.2 就用它，没有就用 runner 默认的 Xcode。
+          if [ -d /Applications/Xcode_27.2.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          else
+            echo "Xcode_27.2 not found, available Xcodes:"
+            ls -d /Applications/Xcode*.app 2>/dev/null || true
+            echo "Using default: $(xcode-select -p)"
+          fi
+          xcodebuild -version
+          swift --version
+
+      - name: Apply KumoneCore patches
+        run: |
+          # 补丁顺序是强制的，调换会失败：先是 A0 的 KumonePaths（存储重定向）
+          # 与组装补的 InternalBridge（KumoneCore 内部桥，供插件调 pause /
+          # checkpoint / 设置页），再按 KMUSIC_PREP §3 工作链：
+          # QuizGate → PlatformLayer → QishuiLogin → QishuiBrand → KugouLogin →
+          # QishuiRadio → ShellNav → HomeModules → ClipboardAccount →
+          # PathPriority → LatencyTest → UpdaterDrop → BackgroundDownload →
+          # ThemeGreen → AboutTheme（共 17 个）。
+          # 依赖关系举例：ClipboardAccount 的 store 扩展须在 PlatformLayer 之后；
+          # ShellNav 必须在 HomeModules 之前（C6 的壳 hunk 改的是 A10 才加的
+          # onSwitchAccount 行）；QishuiBrand 必须在 QishuiLogin 之后
+          # （改的是移植来的文件里的一行字面量）；PathPriority（改解析、改流）
+          # 与 ShellNav（改渲染）绝不能合批。
+          cd Kumone && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/KumonePaths.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/InternalBridge.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/QuizGate.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/PlatformLayer.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/QishuiLogin.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/QishuiBrand.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/KugouLogin.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/QishuiRadio.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/ShellNav.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/HomeModules.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/ClipboardAccount.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/PathPriority.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/LatencyTest.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/UpdaterDrop.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/BackgroundDownload.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/ThemeGreen.patch && git apply ../kmusic-gnoix-plugin/patches/KumoneCore/AboutTheme.patch && git diff --stat
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: kmusic-gnoix-plugin
+        run: ./scripts/generate-xcodeproj.sh
+
+      - name: Build KmusicPlugin framework (arm64, unsigned)
+        working-directory: kmusic-gnoix-plugin
+        run: |
+          xcodebuild \
+            -project KmusicPlugin.xcodeproj \
+            -scheme KmusicPlugin \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/xcodebuild \
+            BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package .gnoixplugin
+        working-directory: kmusic-gnoix-plugin
+        run: ./scripts/package-plugin.sh
+
+      - name: Upload Kmusic.gnoixplugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kmusic.gnoixplugin
+          path: kmusic-gnoix-plugin/build/Kmusic.gnoixplugin
+          if-no-files-found: error
+          retention-days: 30
