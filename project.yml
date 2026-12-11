@@ -67,6 +67,11 @@ targets:
     platform: iOS
     sources:
       - path: Sources/KmusicPlugin
+      # 汽水验证 React 与听歌模式图标以文件夹引用拷进 framework（见下面注释）。
+      - path: Resources/QishuiVerificationAssets
+        type: folder
+      - path: Resources/QishuiModeIcons
+        type: folder
     info:
       path: Resources/Info.plist
       # 根因（Antunes 第 7/8/9 次运行都栽在这里）：XcodeGen 每次生成工程时都会
@@ -130,10 +135,9 @@ targets:
     # 一旦访问 Bundle.module 就会 fatalError（QishuiLogin 补丁里随移植内置
     # Bundle(for:) 修复，见 KMUSIC_PREP §2d）。所以把这两组资源直接拷进仓库
     #（Resources/QishuiVerificationAssets、Resources/QishuiModeIcons），
-    # 声明为本 target 的 resources；目录以文件夹引用原样拷进 framework，
-    # 移植代码改从 framework bundle 里找。
+    # 以文件夹引用（type: folder）声明为本 target 的 sources，原样拷进
+    # framework，移植代码改从 framework bundle 里找。
+    # 注意：不要用 resources: 键——xcodegen 会静默忽略它（Coda run #2 的教训；
+    # run #5 的包因此缺了这两组资源，汽水验证会报“组件暂时不可用”）。
     # 注意：Kumone 0.4.0 的 Package.swift 里 KumoneCore target 写了
     # exclude: ["Resources"]，上游包不会自带这两组资源，必须在这里声明。
-    resources:
-      - path: Resources/QishuiVerificationAssets
-      - path: Resources/QishuiModeIcons
