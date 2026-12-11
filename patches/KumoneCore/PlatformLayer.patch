@@ -800,9 +800,9 @@ index 0000000..d527527
 +            guard let uid = AccountStore.shared.profile?.userId else { return [] }
 +            return try await MusicAPI.userPlaylists(uid: uid)
 +        case .kugou:
-+            return try playlists(from: requireKugouAPI().userPlaylists())
++            return try await playlists(from: requireKugouAPI().userPlaylists())
 +        case .qishui:
-+            return try playlists(from: requireQishuiAPI().userPlaylists())
++            return try await playlists(from: requireQishuiAPI().userPlaylists())
 +        }
 +    }
 +
